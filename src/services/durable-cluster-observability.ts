@@ -206,6 +206,12 @@ export interface ClusterDurableQueuesSummary {
     oldestAmbiguousAt?: number;
     oldestAmbiguousAgeMs?: number;
   };
+  /** Permanent compact retention tombstone counts (when reported by the store). */
+  tombstones?: {
+    inbox: number;
+    outbox: number;
+    controlOperations: number;
+  };
   /** Persisted telemetry from the latest cluster-wide terminal queue retention GC sweep. */
   retentionGc?: DurableQueueRetentionStatus;
 }
@@ -1430,6 +1436,15 @@ export function buildClusterQueuesSummary(
         ? { oldestAmbiguousAt: stats.controlOperations.oldestAmbiguousAt, oldestAmbiguousAgeMs: controlOldestAmbiguousAgeMs }
         : {}),
     },
+    ...(stats.tombstones
+      ? {
+          tombstones: {
+            inbox: stats.tombstones.inbox,
+            outbox: stats.tombstones.outbox,
+            controlOperations: stats.tombstones.controlOperations,
+          },
+        }
+      : {}),
   };
 }
 
@@ -1965,12 +1980,37 @@ export function formatClusterMetricsPrometheus(
       'gauge',
       [{ labels: {}, value: q.alertLevel === 'critical' ? 2 : q.alertLevel === 'warning' ? 1 : 0 }],
     );
+    if (q.tombstones) {
+      pushMetric(
+        'botmux_cluster_durable_queue_tombstone_rows',
+        'Permanent compact identity/recovery tombstone row counts retained after terminal queue compaction.',
+        'gauge',
+        [
+          { labels: { table: 'inbox' }, value: q.tombstones.inbox },
+          { labels: { table: 'outbox' }, value: q.tombstones.outbox },
+          { labels: { table: 'control_operations' }, value: q.tombstones.controlOperations },
+        ],
+      );
+    }
+    const queueGcDeletedSamples: Array<{ labels: Record<string, string>; value: number }> = [];
     if (q.retentionGc?.lastInboxDeleted !== undefined) {
+      queueGcDeletedSamples.push({ labels: { table: 'inbox' }, value: q.retentionGc.lastInboxDeleted });
+    }
+    if (q.retentionGc?.lastOutboxDeleted !== undefined) {
+      queueGcDeletedSamples.push({ labels: { table: 'outbox' }, value: q.retentionGc.lastOutboxDeleted });
+    }
+    if (q.retentionGc?.lastControlOperationsDeleted !== undefined) {
+      queueGcDeletedSamples.push({
+        labels: { table: 'control_operations' },
+        value: q.retentionGc.lastControlOperationsDeleted,
+      });
+    }
+    if (queueGcDeletedSamples.length > 0) {
       pushMetric(
         'botmux_cluster_durable_queue_gc_last_deleted',
-        'Completed inbox rows deleted in the most recent durable queue retention GC pass.',
+        'Terminal rows compacted in the most recent durable queue retention GC pass.',
         'gauge',
-        [{ labels: { table: 'inbox' }, value: q.retentionGc.lastInboxDeleted }],
+        queueGcDeletedSamples,
       );
     }
     if (q.retentionGc?.lastSweepAt !== undefined) {

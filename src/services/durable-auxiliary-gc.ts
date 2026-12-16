@@ -577,7 +577,9 @@ export function createDefaultAuxiliaryGcNamespaces(options?: {
       verifyDeletable: async ({ store, record, now }) => {
         const parsed = parseDurableCloseEffectFence(record);
         if (!parsed) return 'retain_unknown';
-        const operation = await store.readControlOperation(parsed.operationId);
+        const operation = typeof store.readControlOperationStatus === 'function'
+          ? await store.readControlOperationStatus(parsed.operationId)
+          : await store.readControlOperation(parsed.operationId);
         if (!operation) return 'retain_unknown';
         if (operation.sessionKey !== parsed.sessionKey) return 'retain_unknown';
         if (operation.state !== 'completed') return 'retain_live';

@@ -355,6 +355,24 @@ describe('external durable coordination provider', () => {
     await modern.close();
   });
 
+  it('exposes readControlOperationStatus only when advertised by provider hello capabilities', async () => {
+    const legacy = await ExternalDurableCoordinationStore.connect(providerCommand());
+    expect(legacy.readControlOperationStatus).toBeUndefined();
+    await legacy.close();
+
+    const modern = await ExternalDurableCoordinationStore.connect(
+      providerCommand(['--read-control-status-capability']),
+    );
+    expect(typeof modern.readControlOperationStatus).toBe('function');
+    await expect(modern.readControlOperationStatus!('op-completed'))
+      .resolves.toEqual({ operationId: 'op-completed', sessionKey: 'session-a', state: 'completed', updatedAt: 200 });
+    await expect(modern.readControlOperationStatus!('op-missing'))
+      .resolves.toBeUndefined();
+    await expect(modern.readControlOperationStatus!('op-mismatched'))
+      .rejects.toThrow(/mismatched control operation status/);
+    await modern.close();
+  });
+
   it('exposes readCoordinationQueueStats only when advertised by provider hello capabilities', async () => {
     const legacy = await ExternalDurableCoordinationStore.connect(providerCommand());
     expect(legacy.readCoordinationQueueStats).toBeUndefined();
@@ -369,6 +387,7 @@ describe('external durable coordination provider', () => {
       inbox: { queued: 2, claimed: 1, expiredClaims: 0, completed: 10, oldestQueuedAt: 95_000 },
       outbox: { pending: 1, reserved: 0, attempting: 1, ambiguous: 1, delivered: 20, oldestPendingAt: 98_000, oldestAmbiguousAt: 90_000, expiredReserved: 0, expiredAttempting: 0 },
       controlOperations: { pending: 0, attempting: 0, ambiguous: 0, completed: 5 },
+      tombstones: { inbox: 4, outbox: 2, controlOperations: 1 },
     });
     await modern.close();
   });
@@ -400,12 +419,19 @@ describe('external durable coordination provider', () => {
       .resolves.toEqual({
         kind: 'pruned',
         inboxDeleted: 3,
+        outboxDeleted: 2,
+        controlOperationsDeleted: 1,
         hasMore: true,
+        nextCursor: {
+          inbox: { completedAt: 100, eventId: 'evt-3' },
+        },
       });
     await expect(modern.pruneTerminalCoordinationRecords!({ lease, inboxCompletedBefore: 100, limitPerTable: 10 }))
       .resolves.toEqual({
         kind: 'pruned',
         inboxDeleted: 3,
+        outboxDeleted: 2,
+        controlOperationsDeleted: 1,
         hasMore: false,
       });
     await modern.close();

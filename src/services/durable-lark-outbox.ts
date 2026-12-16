@@ -1,7 +1,13 @@
 import type { SendMessageFn, ReplyMessageFn } from '../cli/send-dispatch.js';
 import { describeSendFailure } from '../cli/send-dispatch.js';
 import type { ManagedHookOrigin } from './hook-runner.js';
-import type { DurableJson, DurableOutboxMessage, DurableOutboxRecord, DurableOutboxStore } from './durable-coordination.js';
+import {
+  DURABLE_OUTBOX_COMPACTED_PAYLOAD_TYPE,
+  type DurableJson,
+  type DurableOutboxMessage,
+  type DurableOutboxRecord,
+  type DurableOutboxStore,
+} from './durable-coordination.js';
 import type {
   DurableOutboxDeliveryContext,
   DurableOutboxDeliveryResult,
@@ -223,6 +229,12 @@ export async function durableReplyFileContent(
 ): Promise<string> {
   const prior = await store.readOutbox(messageId);
   if (!prior) return proposed;
+  const compacted = record(prior.payload);
+  if (compacted?.type === DURABLE_OUTBOX_COMPACTED_PAYLOAD_TYPE) {
+    return compacted.replyFileDigest === digest && typeof compacted.replyFileContent === 'string'
+      ? compacted.replyFileContent
+      : proposed;
+  }
   const parsed = parseDurableLarkOutboxRecord(prior);
   return parsed.msgType === 'file' && parsed.hookContext?.replyFileDigest === digest
     ? parsed.content : proposed;

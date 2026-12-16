@@ -17,6 +17,7 @@ import type {
   CompleteOutboxAttemptInput,
   ControlOperationAttempt,
   ControlOperationMutationResult,
+  ControlOperationState,
   DeleteAuxiliaryStateInput,
   DeleteAuxiliaryStateResult,
   DeleteSessionInput,
@@ -25,6 +26,7 @@ import type {
   DurableCoordinationQueueStats,
   DurableCoordinationStore,
   DurableControlOperationRecord,
+  DurableControlOperationStatus,
   DurableInboxEvent,
   DurableInboxState,
   DurableInboxStatus,
@@ -43,6 +45,7 @@ import type {
   OutboxAttempt,
   OutboxMutationResult,
   OutboxReservation,
+  PruneTerminalCoordinationCursor,
   PruneTerminalCoordinationRecordsInput,
   PruneTerminalCoordinationRecordsResult,
   ReconcileControlOperationInput,
@@ -64,11 +67,12 @@ import type {
 } from './durable-coordination.js';
 import {
   DURABLE_INBOX_LANE_LARK_MESSAGE,
+  DURABLE_OUTBOX_COMPACTED_PAYLOAD_TYPE,
   DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND,
 } from './durable-coordination.js';
 import { durableInboxPayloadsAreEquivalent } from './durable-inbox-idempotency.js';
 
-export const SQLITE_DURABLE_COORDINATION_SCHEMA_VERSION = 6;
+export const SQLITE_DURABLE_COORDINATION_SCHEMA_VERSION = 7;
 
 export interface SqliteDurableCoordinationOptions {
   /** 测试 seam；生产默认使用当前进程时钟。 */
@@ -137,6 +141,9 @@ CREATE INDEX IF NOT EXISTS durable_inbox_claim_idx
   ON durable_inbox(state, visible_at, created_at, event_id);
 CREATE INDEX IF NOT EXISTS durable_inbox_partition_claim_idx
   ON durable_inbox(partition_key, state, claim_until);
+CREATE INDEX IF NOT EXISTS durable_inbox_completed_retention_idx
+  ON durable_inbox(state, completed_at, event_id)
+  WHERE state = 'completed' AND completed_at IS NOT NULL;
 CREATE TABLE IF NOT EXISTS durable_inbox_order (
   sequence INTEGER PRIMARY KEY AUTOINCREMENT,
   event_id TEXT NOT NULL UNIQUE
@@ -176,12 +183,31 @@ CREATE TABLE IF NOT EXISTS durable_outbox (
 );
 CREATE INDEX IF NOT EXISTS durable_outbox_claim_idx
   ON durable_outbox(state, visible_at, created_at, message_id);
+CREATE INDEX IF NOT EXISTS durable_outbox_delivered_retention_idx
+  ON durable_outbox(state, updated_at, message_id)
+  WHERE state = 'delivered';
 CREATE TABLE IF NOT EXISTS durable_outbox_order (
   sequence INTEGER PRIMARY KEY AUTOINCREMENT,
   message_id TEXT NOT NULL UNIQUE
 );
 INSERT OR IGNORE INTO durable_outbox_order(message_id)
   SELECT message_id FROM durable_outbox ORDER BY created_at, message_id;
+
+-- Permanent compact idempotency & settlement evidence left when retention GC
+-- compacts a delivered outbox payload and removes its order row.
+CREATE TABLE IF NOT EXISTS durable_outbox_retention_tombstone (
+  message_id TEXT PRIMARY KEY,
+  session_key TEXT NOT NULL,
+  fifo_lane TEXT NOT NULL DEFAULT 'main' CHECK(fifo_lane IN ('main', 'lark-close-command')),
+  payload_hash TEXT NOT NULL,
+  origin_epoch INTEGER NOT NULL CHECK(origin_epoch >= 1),
+  attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+  receipt_json TEXT,
+  reply_file_digest TEXT,
+  reply_file_content TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS durable_control_operations (
   operation_id TEXT PRIMARY KEY,
@@ -201,6 +227,20 @@ CREATE TABLE IF NOT EXISTS durable_control_operations (
 );
 CREATE INDEX IF NOT EXISTS durable_control_session_state_idx
   ON durable_control_operations(session_key, state, created_at, operation_id);
+CREATE INDEX IF NOT EXISTS durable_control_completed_retention_idx
+  ON durable_control_operations(state, updated_at, operation_id)
+  WHERE state = 'completed';
+
+-- Permanent compact idempotency & status evidence left when retention GC
+-- compacts a completed control operation whose source inbox is already terminal.
+CREATE TABLE IF NOT EXISTS durable_control_operation_retention_tombstone (
+  operation_id TEXT PRIMARY KEY,
+  session_key TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS durable_control_tombstone_session_idx
+  ON durable_control_operation_retention_tombstone(session_key);
 `;
 
 type LeaseRow = {
@@ -381,6 +421,20 @@ function inboxClaim(row: InboxRow): InboxClaim {
   };
 }
 
+type OutboxTombstoneRow = {
+  message_id: string;
+  session_key: string;
+  fifo_lane: string;
+  payload_hash: string;
+  origin_epoch: number;
+  attempts: number;
+  receipt_json: string | null;
+  reply_file_digest: string | null;
+  reply_file_content: string | null;
+  created_at: number;
+  updated_at: number;
+};
+
 function outboxRecord(row: OutboxRow): DurableOutboxRecord {
   return {
     messageId: row.message_id,
@@ -395,6 +449,66 @@ function outboxRecord(row: OutboxRow): DurableOutboxRecord {
     ...(row.last_error !== null ? { lastError: row.last_error } : {}),
     updatedAt: Number(row.updated_at),
   };
+}
+
+function outboxTombstoneRecord(row: OutboxTombstoneRow): DurableOutboxRecord {
+  return {
+    messageId: row.message_id,
+    sessionKey: row.session_key,
+    payload: {
+      version: 1,
+      type: DURABLE_OUTBOX_COMPACTED_PAYLOAD_TYPE,
+      messageId: row.message_id,
+      ...(row.reply_file_digest !== null && row.reply_file_content !== null
+        ? {
+            replyFileDigest: row.reply_file_digest,
+            replyFileContent: row.reply_file_content,
+          }
+        : {}),
+    },
+    visibleAt: Number(row.created_at),
+    createdAt: Number(row.created_at),
+    state: 'delivered',
+    originEpoch: Number(row.origin_epoch),
+    attempts: Number(row.attempts),
+    ...(row.receipt_json !== null ? { receipt: parseJson(row.receipt_json) } : {}),
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+function extractReplyFileEvidence(payloadJson: string): {
+  replyFileDigest: string | null;
+  replyFileContent: string | null;
+} {
+  try {
+    const parsed = JSON.parse(payloadJson) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { replyFileDigest: null, replyFileContent: null };
+    }
+    const hookCtx = parsed.hookContext as Record<string, unknown> | undefined;
+    if (
+      parsed.type === 'botmux.lark.outbound'
+      && parsed.msgType === 'file'
+      && typeof parsed.content === 'string'
+      && Buffer.byteLength(parsed.content, 'utf8') <= 4_096
+      && hookCtx
+      && typeof hookCtx === 'object'
+      && !Array.isArray(hookCtx)
+      && typeof hookCtx.replyFileDigest === 'string'
+      && hookCtx.replyFileDigest.length > 0
+      && hookCtx.replyFileDigest.length <= 256
+    ) {
+      return {
+        replyFileDigest: hookCtx.replyFileDigest,
+        replyFileContent: parsed.content,
+      };
+    }
+  } catch { /* non-Lark or non-file payload */ }
+  return { replyFileDigest: null, replyFileContent: null };
+}
+
+function isControlOriginatedOutboxId(messageId: string): boolean {
+  return messageId.startsWith('control_notice_') || messageId.startsWith('control_update_');
 }
 
 function controlOperationRecord(row: ControlOperationRow): DurableControlOperationRecord {
@@ -504,6 +618,17 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
         ).run(6);
       });
       schemaVersion = 6;
+    }
+    if (schemaVersion === 6) {
+      // v7 adds permanent compact tombstones for delivered outbox and completed
+      // control operations plus partial composite retention indexes. All DDL
+      // statements above are idempotent and already applied before this bump.
+      this.transaction(() => {
+        this.db.prepare(
+          'UPDATE durable_coordination_meta SET schema_version = ? WHERE singleton = 1',
+        ).run(7);
+      });
+      schemaVersion = 7;
     }
     if (schemaVersion !== undefined && schemaVersion !== SQLITE_DURABLE_COORDINATION_SCHEMA_VERSION) {
       throw new Error(`unsupported durable coordination schema version ${schemaVersion}`);
@@ -1137,6 +1262,17 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
     const payload = encoded(input.message.payload);
     return this.transaction(() => {
       if (!this.leaseIsCurrent(input.lease, now)) return { kind: 'stale_lease' as const };
+      const compacted = this.db.prepare(
+        'SELECT session_key, fifo_lane, payload_hash FROM durable_outbox_retention_tombstone WHERE message_id = ?',
+      ).get(input.message.messageId) as { session_key: string; fifo_lane: string; payload_hash: string } | undefined;
+      if (compacted) {
+        const sameLane = input.message.fifoLane === undefined || compacted.fifo_lane === input.message.fifoLane;
+        return compacted.session_key === input.message.sessionKey
+          && compacted.payload_hash === payload.hash
+          && sameLane
+          ? { kind: 'duplicate' as const }
+          : { kind: 'conflict' as const };
+      }
       const inserted = this.db.prepare(
         `INSERT INTO durable_outbox(
            message_id, session_key, fifo_lane, payload_json, payload_hash, origin_epoch, state,
@@ -1422,8 +1558,15 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
   }
 
   async readOutbox(messageId: string): Promise<DurableOutboxRecord | undefined> {
-    const row = this.selectOutbox(nonempty(messageId, 'messageId'));
-    return row ? outboxRecord(row) : undefined;
+    const id = nonempty(messageId, 'messageId');
+    const row = this.selectOutbox(id);
+    if (row) return outboxRecord(row);
+    const compacted = this.db.prepare(
+      `SELECT message_id, session_key, fifo_lane, payload_hash, origin_epoch, attempts,
+              receipt_json, reply_file_digest, reply_file_content, created_at, updated_at
+         FROM durable_outbox_retention_tombstone WHERE message_id = ?`,
+    ).get(id) as OutboxTombstoneRow | undefined;
+    return compacted ? outboxTombstoneRecord(compacted) : undefined;
   }
 
   private selectControlOperation(operationId: string): ControlOperationRow | undefined {
@@ -1447,6 +1590,15 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
     const payload = encoded(input.operation.payload);
     return this.transaction(() => {
       if (!this.leaseIsCurrent(input.lease, now)) return { kind: 'stale_lease' as const };
+      const compacted = this.db.prepare(
+        `SELECT session_key, payload_hash
+           FROM durable_control_operation_retention_tombstone WHERE operation_id = ?`,
+      ).get(operationId) as { session_key: string; payload_hash: string } | undefined;
+      if (compacted) {
+        return compacted.session_key === input.operation.sessionKey && compacted.payload_hash === payload.hash
+          ? { kind: 'duplicate' as const }
+          : { kind: 'conflict' as const };
+      }
       const inserted = this.db.prepare(
         `INSERT INTO durable_control_operations(
            operation_id, session_key, payload_json, payload_hash, origin_epoch,
@@ -1672,6 +1824,39 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
     return row ? controlOperationRecord(row) : undefined;
   }
 
+  async readControlOperationStatus(
+    operationId: string,
+  ): Promise<DurableControlOperationStatus | undefined> {
+    const id = nonempty(operationId, 'operationId');
+    const row = this.db.prepare(
+      `SELECT operation_id, session_key, state, updated_at
+         FROM durable_control_operations WHERE operation_id = ?`,
+    ).get(id) as {
+      operation_id: string;
+      session_key: string;
+      state: ControlOperationState;
+      updated_at: number;
+    } | undefined;
+    if (row) {
+      return {
+        operationId: row.operation_id,
+        sessionKey: row.session_key,
+        state: row.state,
+        updatedAt: Number(row.updated_at),
+      };
+    }
+    const compacted = this.db.prepare(
+      `SELECT operation_id, session_key, updated_at
+         FROM durable_control_operation_retention_tombstone WHERE operation_id = ?`,
+    ).get(id) as { operation_id: string; session_key: string; updated_at: number } | undefined;
+    return compacted ? {
+      operationId: compacted.operation_id,
+      sessionKey: compacted.session_key,
+      state: 'completed' as const,
+      updatedAt: Number(compacted.updated_at),
+    } : undefined;
+  }
+
   async commitControlOperationCanonical(
     input: CommitControlOperationCanonicalInput,
   ): Promise<CommitControlOperationCanonicalResult> {
@@ -1722,20 +1907,34 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
         throw new Error('canonical control commit requires its completed control operation');
       }
       // Validate every output before any write so a payload conflict cannot leave
-      // half of the canonical/operation/outbox transaction behind.
+      // half of the canonical/operation/outbox transaction behind. Check both
+      // live rows and compacted tombstones so retired outputs can never replay.
+      const tombstonedMessageIds = new Set<string>();
       for (const { message, payload } of prepared) {
         const current = this.db.prepare(
           'SELECT session_key, fifo_lane, payload_hash FROM durable_outbox WHERE message_id = ?',
         ).get(message.messageId) as { session_key: string; fifo_lane: string; payload_hash: string } | undefined;
-        if (!current) continue;
-        const sameLane = message.fifoLane === undefined || current.fifo_lane === message.fifoLane;
-        if (current.session_key !== message.sessionKey || current.payload_hash !== payload.hash || !sameLane) {
+        if (current) {
+          const sameLane = message.fifoLane === undefined || current.fifo_lane === message.fifoLane;
+          if (current.session_key !== message.sessionKey || current.payload_hash !== payload.hash || !sameLane) {
+            return { kind: 'outbox_conflict' as const, messageId: message.messageId };
+          }
+          continue;
+        }
+        const compacted = this.db.prepare(
+          'SELECT session_key, fifo_lane, payload_hash FROM durable_outbox_retention_tombstone WHERE message_id = ?',
+        ).get(message.messageId) as { session_key: string; fifo_lane: string; payload_hash: string } | undefined;
+        if (!compacted) continue;
+        const sameLane = message.fifoLane === undefined || compacted.fifo_lane === message.fifoLane;
+        if (compacted.session_key !== message.sessionKey || compacted.payload_hash !== payload.hash || !sameLane) {
           return { kind: 'outbox_conflict' as const, messageId: message.messageId };
         }
+        tombstonedMessageIds.add(message.messageId);
       }
 
       const writeOutbox = (): void => {
         for (const { message, payload } of prepared) {
+          if (tombstonedMessageIds.has(message.messageId)) continue;
           const inserted = this.db.prepare(
             `INSERT INTO durable_outbox(
                message_id, session_key, fifo_lane, payload_json, payload_hash, origin_epoch, state,
@@ -1864,6 +2063,17 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
       oldest_ambiguous_at: number | null;
     };
 
+    const tombstoneRow = this.db.prepare(
+      `SELECT
+         (SELECT COUNT(*) FROM durable_inbox_retention_tombstone) AS inbox,
+         (SELECT COUNT(*) FROM durable_outbox_retention_tombstone) AS outbox,
+         (SELECT COUNT(*) FROM durable_control_operation_retention_tombstone) AS control_operations`,
+    ).get() as {
+      inbox: number;
+      outbox: number;
+      control_operations: number;
+    };
+
     return {
       sampledAt: now,
       inbox: {
@@ -1894,6 +2104,11 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
         completed: Number(controlRow.completed),
         ...(controlRow.oldest_ambiguous_at !== null ? { oldestAmbiguousAt: Number(controlRow.oldest_ambiguous_at) } : {}),
       },
+      tombstones: {
+        inbox: Number(tombstoneRow.inbox),
+        outbox: Number(tombstoneRow.outbox),
+        controlOperations: Number(tombstoneRow.control_operations),
+      },
     };
   }
 
@@ -1906,6 +2121,27 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
     if (input.inboxCompletedBefore !== undefined) {
       timestamp(input.inboxCompletedBefore, 'inboxCompletedBefore');
     }
+    if (input.outboxDeliveredBefore !== undefined) {
+      timestamp(input.outboxDeliveredBefore, 'outboxDeliveredBefore');
+    }
+    if (input.controlCompletedBefore !== undefined) {
+      timestamp(input.controlCompletedBefore, 'controlCompletedBefore');
+    }
+    const inboxCursor = input.cursor?.inbox;
+    if (inboxCursor !== undefined) {
+      timestamp(inboxCursor.completedAt, 'cursor.inbox.completedAt');
+      nonempty(inboxCursor.eventId, 'cursor.inbox.eventId');
+    }
+    const outboxCursor = input.cursor?.outbox;
+    if (outboxCursor !== undefined) {
+      timestamp(outboxCursor.updatedAt, 'cursor.outbox.updatedAt');
+      nonempty(outboxCursor.messageId, 'cursor.outbox.messageId');
+    }
+    const controlCursor = input.cursor?.controlOperations;
+    if (controlCursor !== undefined) {
+      timestamp(controlCursor.updatedAt, 'cursor.controlOperations.updatedAt');
+      nonempty(controlCursor.operationId, 'cursor.controlOperations.operationId');
+    }
     const probeLimit = input.limitPerTable + 1;
     return this.transaction(() => {
       // Sample clock inside BEGIN IMMEDIATE so lock-wait cannot extend an expired lease.
@@ -1914,27 +2150,45 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
         return { kind: 'stale_lease' as const };
       }
       let inboxDeleted = 0;
+      let outboxDeleted = 0;
+      let controlOperationsDeleted = 0;
       let hasMore = false;
+      const nextCursor: PruneTerminalCoordinationCursor = {};
 
       if (input.inboxCompletedBefore !== undefined) {
-        const candidates = this.db.prepare(
-          `SELECT event_id, lane, partition_key, updated_at, completed_at
-             FROM durable_inbox
-             WHERE state = 'completed'
-               AND completed_at IS NOT NULL
-               AND completed_at <= ?
-               AND updated_at <= ?
-             ORDER BY completed_at, event_id
-             LIMIT ?`,
-        ).all(input.inboxCompletedBefore, input.inboxCompletedBefore, probeLimit) as {
+        const candidates = (inboxCursor
+          ? this.db.prepare(
+              `SELECT event_id, lane, partition_key, updated_at, completed_at
+                 FROM durable_inbox
+                 WHERE state = 'completed'
+                   AND completed_at IS NOT NULL
+                   AND completed_at <= ?
+                   AND (completed_at, event_id) > (?, ?)
+                 ORDER BY completed_at, event_id
+                 LIMIT ?`,
+            ).all(input.inboxCompletedBefore, inboxCursor.completedAt, inboxCursor.eventId, probeLimit)
+          : this.db.prepare(
+              `SELECT event_id, lane, partition_key, updated_at, completed_at
+                 FROM durable_inbox
+                 WHERE state = 'completed'
+                   AND completed_at IS NOT NULL
+                   AND completed_at <= ?
+                 ORDER BY completed_at, event_id
+                 LIMIT ?`,
+            ).all(input.inboxCompletedBefore, probeLimit)
+        ) as {
           event_id: string;
           lane: string;
           partition_key: string;
           updated_at: number;
           completed_at: number;
         }[];
-        if (candidates.length > input.limitPerTable) hasMore = true;
         const batch = candidates.slice(0, input.limitPerTable);
+        if (candidates.length > input.limitPerTable && batch.length > 0) {
+          hasMore = true;
+          const last = batch[batch.length - 1]!;
+          nextCursor.inbox = { completedAt: Number(last.completed_at), eventId: last.event_id };
+        }
         const delInbox = this.db.prepare("DELETE FROM durable_inbox WHERE event_id = ? AND state = 'completed'");
         const delOrder = this.db.prepare('DELETE FROM durable_inbox_order WHERE event_id = ?');
         const insertTombstone = this.db.prepare(
@@ -1943,6 +2197,7 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
            ) VALUES(?, ?, ?, ?, ?)`,
         );
         for (const row of batch) {
+          if (Number(row.updated_at) > input.inboxCompletedBefore) continue;
           // Tombstone first, main/order second, all in this same transaction.
           // Any conflict or later failure rolls back the whole batch.
           insertTombstone.run(
@@ -1961,10 +2216,211 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
         }
       }
 
+      if (input.controlCompletedBefore !== undefined) {
+        const candidates = (controlCursor
+          ? this.db.prepare(
+              `SELECT operation_id, session_key, payload_hash, updated_at
+                 FROM durable_control_operations
+                 WHERE state = 'completed'
+                   AND updated_at <= ?
+                   AND (updated_at, operation_id) > (?, ?)
+                 ORDER BY updated_at, operation_id
+                 LIMIT ?`,
+            ).all(input.controlCompletedBefore, controlCursor.updatedAt, controlCursor.operationId, probeLimit)
+          : this.db.prepare(
+              `SELECT operation_id, session_key, payload_hash, updated_at
+                 FROM durable_control_operations
+                 WHERE state = 'completed'
+                   AND updated_at <= ?
+                 ORDER BY updated_at, operation_id
+                 LIMIT ?`,
+            ).all(input.controlCompletedBefore, probeLimit)
+        ) as {
+          operation_id: string;
+          session_key: string;
+          payload_hash: string;
+          updated_at: number;
+        }[];
+        const batch = candidates.slice(0, input.limitPerTable);
+        if (candidates.length > input.limitPerTable && batch.length > 0) {
+          hasMore = true;
+          const last = batch[batch.length - 1]!;
+          nextCursor.controlOperations = { updatedAt: Number(last.updated_at), operationId: last.operation_id };
+        }
+        // Fail-closed evidence check: compact a completed control operation
+        // ONLY when its source inbox (`event_id = operation_id`) is provably
+        // permanently completed past the retention cutoff.
+        const sourceInboxCompleted = this.db.prepare(
+          `SELECT 1 AS ok FROM durable_inbox
+            WHERE event_id = ?
+              AND state = 'completed'
+              AND completed_at IS NOT NULL
+              AND completed_at <= ?
+              AND updated_at <= ?
+            LIMIT 1`,
+        );
+        const sourceTombstoneCompleted = this.db.prepare(
+          `SELECT 1 AS ok FROM durable_inbox_retention_tombstone
+            WHERE event_id = ?
+              AND completed_at <= ?
+              AND updated_at <= ?
+            LIMIT 1`,
+        );
+        const insertControlTombstone = this.db.prepare(
+          `INSERT INTO durable_control_operation_retention_tombstone(
+             operation_id, session_key, payload_hash, updated_at
+           ) VALUES(?, ?, ?, ?)`,
+        );
+        const delControl = this.db.prepare(
+          "DELETE FROM durable_control_operations WHERE operation_id = ? AND state = 'completed'",
+        );
+        for (const row of batch) {
+          const inboxProven = Boolean(sourceInboxCompleted.get(
+            row.operation_id,
+            input.controlCompletedBefore,
+            input.controlCompletedBefore,
+          )) || Boolean(sourceTombstoneCompleted.get(
+            row.operation_id,
+            input.controlCompletedBefore,
+            input.controlCompletedBefore,
+          ));
+          if (!inboxProven) continue;
+          insertControlTombstone.run(
+            row.operation_id,
+            row.session_key,
+            row.payload_hash,
+            row.updated_at,
+          );
+          const res = delControl.run(row.operation_id);
+          if (Number(res.changes) !== 1) {
+            throw new Error(`completed control operation ${row.operation_id} changed during retention prune`);
+          }
+          controlOperationsDeleted += 1;
+        }
+      }
+
+      if (input.outboxDeliveredBefore !== undefined) {
+        const candidates = (outboxCursor
+          ? this.db.prepare(
+              `SELECT message_id, session_key, fifo_lane, payload_json, payload_hash,
+                      origin_epoch, attempts, receipt_json, created_at, updated_at
+                 FROM durable_outbox
+                 WHERE state = 'delivered'
+                   AND updated_at <= ?
+                   AND (updated_at, message_id) > (?, ?)
+                 ORDER BY updated_at, message_id
+                 LIMIT ?`,
+            ).all(input.outboxDeliveredBefore, outboxCursor.updatedAt, outboxCursor.messageId, probeLimit)
+          : this.db.prepare(
+              `SELECT message_id, session_key, fifo_lane, payload_json, payload_hash,
+                      origin_epoch, attempts, receipt_json, created_at, updated_at
+                 FROM durable_outbox
+                 WHERE state = 'delivered'
+                   AND updated_at <= ?
+                 ORDER BY updated_at, message_id
+                 LIMIT ?`,
+            ).all(input.outboxDeliveredBefore, probeLimit)
+        ) as {
+          message_id: string;
+          session_key: string;
+          fifo_lane: string;
+          payload_json: string;
+          payload_hash: string;
+          origin_epoch: number;
+          attempts: number;
+          receipt_json: string | null;
+          created_at: number;
+          updated_at: number;
+        }[];
+        const batch = candidates.slice(0, input.limitPerTable);
+        if (candidates.length > input.limitPerTable && batch.length > 0) {
+          hasMore = true;
+          const last = batch[batch.length - 1]!;
+          nextCursor.outbox = { updatedAt: Number(last.updated_at), messageId: last.message_id };
+        }
+        const hasUnresolvedControlForSession = this.db.prepare(
+          `SELECT 1 AS blocking FROM durable_control_operations op
+            WHERE op.session_key = ?
+              AND (
+                op.state != 'completed'
+                OR (
+                  NOT EXISTS (
+                    SELECT 1 FROM durable_inbox i
+                     WHERE i.event_id = op.operation_id AND i.state = 'completed'
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM durable_inbox_retention_tombstone t
+                     WHERE t.event_id = op.operation_id
+                  )
+                )
+              )
+            LIMIT 1`,
+        );
+        const hasControlTombstoneForSession = this.db.prepare(
+          `SELECT 1 AS proven FROM durable_control_operation_retention_tombstone
+            WHERE session_key = ? LIMIT 1`,
+        );
+        const hasCompletedControlForSession = this.db.prepare(
+          `SELECT 1 AS proven FROM durable_control_operations
+            WHERE session_key = ? AND state = 'completed' LIMIT 1`,
+        );
+        const controlOutboxSafeCache = new Map<string, boolean>();
+        const isControlOutboxSafe = (sessionKey: string): boolean => {
+          const cached = controlOutboxSafeCache.get(sessionKey);
+          if (cached !== undefined) return cached;
+          const blocking = Boolean(hasUnresolvedControlForSession.get(sessionKey));
+          const provenLineage = !blocking && (
+            Boolean(hasControlTombstoneForSession.get(sessionKey))
+            || Boolean(hasCompletedControlForSession.get(sessionKey))
+          );
+          controlOutboxSafeCache.set(sessionKey, provenLineage);
+          return provenLineage;
+        };
+        const insertOutboxTombstone = this.db.prepare(
+          `INSERT INTO durable_outbox_retention_tombstone(
+             message_id, session_key, fifo_lane, payload_hash, origin_epoch, attempts,
+             receipt_json, reply_file_digest, reply_file_content, created_at, updated_at
+           ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        const delOutbox = this.db.prepare("DELETE FROM durable_outbox WHERE message_id = ? AND state = 'delivered'");
+        const delOutboxOrder = this.db.prepare('DELETE FROM durable_outbox_order WHERE message_id = ?');
+        for (const row of batch) {
+          if (isControlOriginatedOutboxId(row.message_id) && !isControlOutboxSafe(row.session_key)) {
+            continue;
+          }
+          const replyFile = extractReplyFileEvidence(row.payload_json);
+          insertOutboxTombstone.run(
+            row.message_id,
+            row.session_key,
+            row.fifo_lane,
+            row.payload_hash,
+            row.origin_epoch,
+            row.attempts,
+            row.receipt_json,
+            replyFile.replyFileDigest,
+            replyFile.replyFileContent,
+            row.created_at,
+            row.updated_at,
+          );
+          const res = delOutbox.run(row.message_id);
+          if (Number(res.changes) !== 1) {
+            throw new Error(`delivered outbox row ${row.message_id} changed during retention prune`);
+          }
+          delOutboxOrder.run(row.message_id);
+          outboxDeleted += 1;
+        }
+      }
+
+      const hasNextCursor = nextCursor.inbox !== undefined
+        || nextCursor.outbox !== undefined
+        || nextCursor.controlOperations !== undefined;
       return {
         kind: 'pruned' as const,
         inboxDeleted,
+        outboxDeleted,
+        controlOperationsDeleted,
         hasMore,
+        ...(hasNextCursor ? { nextCursor } : {}),
       };
     });
   }

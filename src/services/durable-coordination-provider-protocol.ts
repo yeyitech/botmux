@@ -43,6 +43,7 @@ export const DURABLE_COORDINATION_PROVIDER_METHODS = [
   'markControlOperationAmbiguous',
   'reconcileControlOperation',
   'readControlOperation',
+  'readControlOperationStatus',
   'commitControlOperationCanonical',
   'readCoordinationQueueStats',
   'pruneTerminalCoordinationRecords',
@@ -406,6 +407,22 @@ export function validateDurableCoordinationProviderResult(
     case 'readControlOperation':
       valid = value === null || controlOperationRecord(value);
       break;
+    case 'readControlOperationStatus': {
+      if (value === null) {
+        valid = true;
+      } else {
+        const item = record(value);
+        valid = !!item
+          && nonempty(item.operationId)
+          && nonempty(item.sessionKey)
+          && (item.state === 'pending'
+            || item.state === 'attempting'
+            || item.state === 'ambiguous'
+            || item.state === 'completed')
+          && integer(item.updatedAt);
+      }
+      break;
+    }
     case 'commitControlOperationCanonical': {
       const item = oneOfKinds(value, ['written', 'conflict', 'stale_lease', 'outbox_conflict']);
       valid = !!item && (item.kind === 'written'
@@ -422,6 +439,12 @@ export function validateDurableCoordinationProviderResult(
       const inbox = record(item?.inbox);
       const outbox = record(item?.outbox);
       const controlOps = record(item?.controlOperations);
+      const tombstones = item?.tombstones === undefined ? undefined : record(item.tombstones);
+      const validTombstones = item?.tombstones === undefined
+        || (!!tombstones
+          && integer(tombstones.inbox)
+          && integer(tombstones.outbox)
+          && integer(tombstones.controlOperations));
       valid = !!item
         && integer(item.sampledAt)
         && !!inbox
@@ -452,14 +475,43 @@ export function validateDurableCoordinationProviderResult(
         && integer(controlOps.attempting)
         && integer(controlOps.ambiguous)
         && integer(controlOps.completed)
-        && (controlOps.oldestAmbiguousAt === undefined || integer(controlOps.oldestAmbiguousAt));
+        && (controlOps.oldestAmbiguousAt === undefined || integer(controlOps.oldestAmbiguousAt))
+        && validTombstones;
       break;
     }
     case 'pruneTerminalCoordinationRecords': {
       const item = oneOfKinds(value, ['pruned', 'stale_lease']);
-      valid = !!item && (item.kind === 'stale_lease'
-        || (integer(item.inboxDeleted)
-          && typeof item.hasMore === 'boolean'));
+      if (!item) {
+        valid = false;
+      } else if (item.kind === 'stale_lease') {
+        valid = true;
+      } else {
+        let validCursor = true;
+        if (item.nextCursor !== undefined) {
+          const cur = record(item.nextCursor);
+          if (!cur) {
+            validCursor = false;
+          } else {
+            if (cur.inbox !== undefined) {
+              const c = record(cur.inbox);
+              if (!c || !integer(c.completedAt) || !nonempty(c.eventId)) validCursor = false;
+            }
+            if (cur.outbox !== undefined) {
+              const c = record(cur.outbox);
+              if (!c || !integer(c.updatedAt) || !nonempty(c.messageId)) validCursor = false;
+            }
+            if (cur.controlOperations !== undefined) {
+              const c = record(cur.controlOperations);
+              if (!c || !integer(c.updatedAt) || !nonempty(c.operationId)) validCursor = false;
+            }
+          }
+        }
+        valid = integer(item.inboxDeleted)
+          && (item.outboxDeleted === undefined || integer(item.outboxDeleted))
+          && (item.controlOperationsDeleted === undefined || integer(item.controlOperationsDeleted))
+          && typeof item.hasMore === 'boolean'
+          && validCursor;
+      }
       break;
     }
     case 'close':

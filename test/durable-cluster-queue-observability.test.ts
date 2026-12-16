@@ -48,6 +48,7 @@ describe('durable coordination queue health observability', () => {
       inbox: { queued: 0, claimed: 0, expiredClaims: 0, completed: 0 },
       outbox: { pending: 0, reserved: 0, attempting: 0, ambiguous: 0, delivered: 0, expiredReserved: 0, expiredAttempting: 0 },
       controlOperations: { pending: 0, attempting: 0, ambiguous: 0, completed: 0 },
+      tombstones: { inbox: 0, outbox: 0, controlOperations: 0 },
     });
 
     // Seed inbox rows: 1 ready queued (visibleAt=1_000_000), 1 future backoff queued (visibleAt=1_500_000),
@@ -233,6 +234,11 @@ describe('durable coordination queue health observability', () => {
         ambiguous: 1,
         completed: 1,
         oldestAmbiguousAt: 1_010_000,
+      },
+      tombstones: {
+        inbox: 0,
+        outbox: 0,
+        controlOperations: 0,
       },
     });
 

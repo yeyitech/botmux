@@ -11,6 +11,7 @@
 export const DURABLE_COORDINATION_CONTRACT_VERSION = 5 as const;
 export const DURABLE_INBOX_LANE_LARK_MESSAGE = 'lark-message' as const;
 export const DURABLE_INBOX_LANE_SESSION_CONTROL = 'session-control' as const;
+export const DURABLE_OUTBOX_COMPACTED_PAYLOAD_TYPE = 'botmux.outbox.compacted-tombstone' as const;
 
 export type DurableJson =
   | null
@@ -564,6 +565,13 @@ export interface DurableOutboxStore {
   readOutbox(messageId: string): Promise<DurableOutboxRecord | undefined>;
 }
 
+export interface DurableControlOperationStatus {
+  operationId: string;
+  sessionKey: string;
+  state: ControlOperationState;
+  updatedAt: number;
+}
+
 export interface DurableControlOperationStore {
   enqueueControlOperation(
     input: EnqueueControlOperationInput,
@@ -590,6 +598,12 @@ export interface DurableControlOperationStore {
     input: ReconcileControlOperationInput,
   ): Promise<ReconcileControlOperationResult>;
   readControlOperation(operationId: string): Promise<DurableControlOperationRecord | undefined>;
+  /**
+   * Lightweight terminal/live status check for a control operation, including
+   * compacted retention tombstones so auxiliary fence GC (`session-control-effect`)
+   * can still prove terminal completion after payload compaction.
+   */
+  readControlOperationStatus?(operationId: string): Promise<DurableControlOperationStatus | undefined>;
   /** Atomically CAS canonical Session, record its permanent operation proof, and enqueue output. */
   commitControlOperationCanonical?(
     input: CommitControlOperationCanonicalInput,
@@ -649,22 +663,56 @@ export interface DurableCoordinationQueueStats {
     /** Oldest `updatedAt` (Unix ms) among `ambiguous` rows. */
     oldestAmbiguousAt?: number;
   };
+  /**
+   * Optional permanent compact identity/recovery tombstone row counts for
+   * capacity planning and long-horizon growth monitoring.
+   */
+  tombstones?: {
+    inbox: number;
+    outbox: number;
+    controlOperations: number;
+  };
+}
+
+export interface PruneTerminalCoordinationCursor {
+  inbox?: { completedAt: number; eventId: string };
+  outbox?: { updatedAt: number; messageId: string };
+  controlOperations?: { updatedAt: number; operationId: string };
 }
 
 export interface PruneTerminalCoordinationRecordsInput {
   /** Cluster-wide GC lease fencing this maintenance call (validated inside the store transaction). */
   lease: SessionLease;
-  /** Delete `durable_inbox` rows in `completed` state whose `completed_at` and `updated_at` are `<= cutoff`. */
+  /** Compact `durable_inbox` rows in `completed` state whose `completed_at` and `updated_at` are `<= cutoff`. */
   inboxCompletedBefore?: number;
-  /** Bounded maximum candidate deletions per call (1..5000). */
+  /**
+   * Compact `durable_outbox` rows in `delivered` state whose `updated_at <= cutoff`.
+   * Control-originated outbox rows (`control_notice_*` / `control_update_*`) are
+   * compacted ONLY when their session has proven terminal control lineage and no
+   * unresolved control operation/inbox remains active.
+   */
+  outboxDeliveredBefore?: number;
+  /**
+   * Compact `durable_control_operations` rows in `completed` state whose
+   * `updated_at <= cutoff` AND whose source inbox (`event_id = operation_id`)
+   * is provably permanently completed past cutoff (in `durable_inbox(completed)`
+   * or `durable_inbox_retention_tombstone`).
+   */
+  controlCompletedBefore?: number;
+  /** Bounded maximum candidate inspections/deletions per table per call (1..5000). */
   limitPerTable: number;
+  /** Optional keyset pagination cursor from a previous batch in the same sweep. */
+  cursor?: PruneTerminalCoordinationCursor;
 }
 
 export type PruneTerminalCoordinationRecordsResult =
   | {
       kind: 'pruned';
       inboxDeleted: number;
+      outboxDeleted?: number;
+      controlOperationsDeleted?: number;
       hasMore: boolean;
+      nextCursor?: PruneTerminalCoordinationCursor;
     }
   | { kind: 'stale_lease' };
 
@@ -682,19 +730,21 @@ export interface DurableCoordinationStore
    */
   readCoordinationQueueStats?(): Promise<DurableCoordinationQueueStats>;
   /**
-   * Optional lease-fenced bounded retention compaction for completed rows in
-   * `durable_inbox` (plus their order rows). Negotiated via external provider
-   * `hello.capabilities`.
+   * Optional lease-fenced bounded retention compaction for terminal rows in
+   * `durable_inbox` (plus `durable_inbox_order`), `durable_control_operations`,
+   * and `durable_outbox` (plus `durable_outbox_order`). Negotiated via external
+   * provider `hello.capabilities`.
    *
-   * Implementations MUST atomically retain compact permanent event-ID seen /
-   * tombstone evidence when removing a payload row. A later enqueue of that
-   * event ID must never return `inserted`; when `readInboxStatus` is supported,
-   * the compacted event remains `completed` so auxiliary evidence GC can finish.
-   * Payloads may be dropped, but stable event identity cannot be reused.
-   *
-   * Delivered outbox and completed control rows are intentionally excluded:
-   * they remain authoritative idempotency/recovery evidence while any source
-   * inbox producer can still replay.
+   * Implementations MUST atomically retain compact permanent identity/recovery
+   * tombstones when removing payload rows:
+   * - Inbox: `enqueueInbox` never returns `inserted`; `readInboxStatus` stays `completed`.
+   * - Control operations: only compacted after source inbox (`event_id = operation_id`)
+   *   is provably permanently completed past cutoff; `enqueueControlOperation` preserves
+   *   `duplicate`/`conflict` and `readControlOperationStatus` stays `completed`.
+   * - Outbox: `control_notice_*`/`control_update_*` only compacted when session control
+   *   lineage is provably settled; `enqueueOutbox` & `commitControlOperationCanonical`
+   *   preserve `duplicate`/`conflict`, and `readOutbox` preserves `delivered` + `receipt`
+   *   (plus file-reply digest metadata).
    */
   pruneTerminalCoordinationRecords?(
     input: PruneTerminalCoordinationRecordsInput,

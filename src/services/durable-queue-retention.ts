@@ -3,6 +3,7 @@ import type {
   DurableAuxiliaryStateRecord,
   DurableCoordinationStore,
   DurableJson,
+  PruneTerminalCoordinationCursor,
   PruneTerminalCoordinationRecordsResult,
   SessionLease,
 } from './durable-coordination.js';
@@ -16,10 +17,18 @@ const MINUTE_MS = 60_000;
 
 export const DURABLE_QUEUE_INBOX_RETENTION_MIN_DAYS = 7;
 export const DURABLE_QUEUE_INBOX_RETENTION_DEFAULT_DAYS = 30;
+export const DURABLE_QUEUE_OUTBOX_RETENTION_MIN_DAYS = 1;
+export const DURABLE_QUEUE_OUTBOX_RETENTION_DEFAULT_DAYS = 30;
+export const DURABLE_QUEUE_CONTROL_RETENTION_MIN_DAYS = 7;
+export const DURABLE_QUEUE_CONTROL_RETENTION_DEFAULT_DAYS = 30;
 export const DURABLE_QUEUE_RETENTION_MAX_DAYS = 3_650;
 
 export const DURABLE_QUEUE_INBOX_RETENTION_DEFAULT_MS =
   DURABLE_QUEUE_INBOX_RETENTION_DEFAULT_DAYS * DAY_MS;
+export const DURABLE_QUEUE_OUTBOX_RETENTION_DEFAULT_MS =
+  DURABLE_QUEUE_OUTBOX_RETENTION_DEFAULT_DAYS * DAY_MS;
+export const DURABLE_QUEUE_CONTROL_RETENTION_DEFAULT_MS =
+  DURABLE_QUEUE_CONTROL_RETENTION_DEFAULT_DAYS * DAY_MS;
 
 export const DURABLE_QUEUE_RETENTION_INTERVAL_DEFAULT_MS = 15 * MINUTE_MS;
 export const DURABLE_QUEUE_RETENTION_INITIAL_DELAY_DEFAULT_MS = 90_000;
@@ -31,6 +40,8 @@ export const DURABLE_QUEUE_RETENTION_STOP_DRAIN_MS = 5_000;
 export interface DurableQueueRetentionConfig {
   enabled: boolean;
   inboxRetentionMs: number;
+  outboxRetentionMs: number;
+  controlRetentionMs: number;
   intervalMs: number;
   batchLimit: number;
   warnings: string[];
@@ -39,6 +50,8 @@ export interface DurableQueueRetentionConfig {
 export interface DurableQueueRetentionTelemetry {
   lastSweepAt?: number;
   lastInboxDeleted?: number;
+  lastOutboxDeleted?: number;
+  lastControlOperationsDeleted?: number;
   lastHasMore?: boolean;
   lastErrors?: number;
 }
@@ -52,6 +65,8 @@ export interface DurableQueueRetentionSweepResult {
   skippedReason?: 'unsupported' | 'occupied' | 'clock_unavailable' | 'lease_lost';
   batchesRun: number;
   inboxDeleted: number;
+  outboxDeleted: number;
+  controlOperationsDeleted: number;
   hasMore: boolean;
   errors: number;
 }
@@ -146,6 +161,22 @@ export function resolveDurableQueueRetentionConfig(
     DURABLE_QUEUE_INBOX_RETENTION_DEFAULT_DAYS,
     warnings,
   );
+  const outboxDays = parseIntRangeEnv(
+    env,
+    'BOTMUX_DURABLE_OUTBOX_RETENTION_DAYS',
+    DURABLE_QUEUE_OUTBOX_RETENTION_MIN_DAYS,
+    DURABLE_QUEUE_RETENTION_MAX_DAYS,
+    DURABLE_QUEUE_OUTBOX_RETENTION_DEFAULT_DAYS,
+    warnings,
+  );
+  const controlDays = parseIntRangeEnv(
+    env,
+    'BOTMUX_DURABLE_CONTROL_RETENTION_DAYS',
+    DURABLE_QUEUE_CONTROL_RETENTION_MIN_DAYS,
+    DURABLE_QUEUE_RETENTION_MAX_DAYS,
+    DURABLE_QUEUE_CONTROL_RETENTION_DEFAULT_DAYS,
+    warnings,
+  );
   const intervalMinutes = parseIntRangeEnv(
     env,
     'BOTMUX_DURABLE_QUEUE_GC_INTERVAL_MINUTES',
@@ -165,6 +196,8 @@ export function resolveDurableQueueRetentionConfig(
   return {
     enabled,
     inboxRetentionMs: inboxDays * DAY_MS,
+    outboxRetentionMs: outboxDays * DAY_MS,
+    controlRetentionMs: controlDays * DAY_MS,
     intervalMs: intervalMinutes * MINUTE_MS,
     batchLimit,
     warnings,
@@ -178,11 +211,15 @@ function parseTelemetryRecord(
   if (!raw || raw.version !== 1 || raw.type !== DURABLE_QUEUE_RETENTION_TELEMETRY_TYPE) return {};
   const lastSweepAt = safeNonNegativeInt(raw.lastSweepAt);
   const lastInboxDeleted = safeNonNegativeInt(raw.lastInboxDeleted);
+  const lastOutboxDeleted = safeNonNegativeInt(raw.lastOutboxDeleted);
+  const lastControlOperationsDeleted = safeNonNegativeInt(raw.lastControlOperationsDeleted);
   const lastErrors = safeNonNegativeInt(raw.lastErrors);
   const lastHasMore = typeof raw.lastHasMore === 'boolean' ? raw.lastHasMore : undefined;
   return {
     ...(lastSweepAt !== undefined ? { lastSweepAt } : {}),
     ...(lastInboxDeleted !== undefined ? { lastInboxDeleted } : {}),
+    ...(lastOutboxDeleted !== undefined ? { lastOutboxDeleted } : {}),
+    ...(lastControlOperationsDeleted !== undefined ? { lastControlOperationsDeleted } : {}),
     ...(lastHasMore !== undefined ? { lastHasMore } : {}),
     ...(lastErrors !== undefined ? { lastErrors } : {}),
   };
@@ -238,28 +275,38 @@ function assertRetentionMs(value: number, name: string, minMs: number): number {
 }
 
 /**
- * Cluster-wide retention compaction GC for completed `durable_inbox` rows.
- *
- * Delivered outbox rows and completed control operations are deliberately NOT
- * compacted: they are idempotency/results evidence for producers whose source
- * inbox can remain queued or claimed and replay after an arbitrarily long
- * outage. Expiring that evidence independently can repeat provider effects or
- * user-visible output. Evidence-aware compaction requires a separate design.
+ * Cluster-wide evidence-aware retention compaction GC for terminal coordination
+ * queues: `durable_inbox(completed)`, `durable_control_operations(completed)`,
+ * and `durable_outbox(delivered)`.
  *
  * Safety invariants:
  * 1. Single-leader mutual exclusion via `auxiliary::queue-gc::lease`.
  * 2. Authoritative store clock (`store.readStoreTime()`); fails closed with
  *    zero deletions when the store clock is absent or unreadable.
- * 3. Every prune batch is lease-fenced inside the provider transaction.
- * 4. Payload deletion atomically leaves a permanent compact event-ID
- *    tombstone; late realtime/history replay can never enqueue the event again.
- * 5. The inbox 7-day floor matches auxiliary admission-evidence TTL, and the
- *    tombstone preserves completed status for subsequent evidence GC.
+ * 3. Every prune batch is lease-fenced inside the provider transaction and
+ *    uses keyset pagination (`nextCursor`) when supported so ineligible rows
+ *    are never re-scanned across batches.
+ * 4. Every compacted row atomically leaves a permanent compact identity /
+ *    recovery tombstone before removing the payload & order rows:
+ *    - Inbox tombstone blocks late duplicate re-execution and preserves
+ *      `readInboxStatus() -> completed` for admission-evidence GC.
+ *    - Control operations are compacted ONLY after their source inbox
+ *      (`event_id = operation_id`) is provably permanently completed past
+ *      cutoff; tombstone preserves `duplicate`/`conflict` and
+ *      `readControlOperationStatus() -> completed` for effect-fence GC.
+ *    - Control-originated outbox rows (`control_notice_*`/`control_update_*`)
+ *      are compacted ONLY after their session has proven settled control
+ *      lineage and zero unresolved control ops/inboxes; outbox tombstones
+ *      preserve `duplicate`/`conflict` (for both `enqueueOutbox` and
+ *      `commitControlOperationCanonical`), settlement `receipt`, and
+ *      file-reply digest metadata.
  */
 export function createDurableQueueRetentionGc(input: {
   store: DurableCoordinationStore;
   ownerId: string;
   inboxRetentionMs?: number;
+  outboxRetentionMs?: number;
+  controlRetentionMs?: number;
   leaseDurationMs?: number;
   batchLimit?: number;
   maxBatchesPerPass?: number;
@@ -270,6 +317,16 @@ export function createDurableQueueRetentionGc(input: {
     input.inboxRetentionMs ?? DURABLE_QUEUE_INBOX_RETENTION_DEFAULT_MS,
     'inboxRetentionMs',
     DURABLE_QUEUE_INBOX_RETENTION_MIN_DAYS * DAY_MS,
+  );
+  const outboxRetentionMs = assertRetentionMs(
+    input.outboxRetentionMs ?? DURABLE_QUEUE_OUTBOX_RETENTION_DEFAULT_MS,
+    'outboxRetentionMs',
+    DURABLE_QUEUE_OUTBOX_RETENTION_MIN_DAYS * DAY_MS,
+  );
+  const controlRetentionMs = assertRetentionMs(
+    input.controlRetentionMs ?? DURABLE_QUEUE_CONTROL_RETENTION_DEFAULT_MS,
+    'controlRetentionMs',
+    DURABLE_QUEUE_CONTROL_RETENTION_MIN_DAYS * DAY_MS,
   );
   const leaseDurationMs = input.leaseDurationMs ?? DURABLE_QUEUE_RETENTION_LEASE_DURATION_DEFAULT_MS;
   const defaultBatchLimit = input.batchLimit ?? DURABLE_QUEUE_RETENTION_BATCH_LIMIT_DEFAULT;
@@ -287,6 +344,8 @@ export function createDurableQueueRetentionGc(input: {
         skippedReason: 'unsupported',
         batchesRun: 0,
         inboxDeleted: 0,
+        outboxDeleted: 0,
+        controlOperationsDeleted: 0,
         hasMore: false,
         errors: 0,
       };
@@ -303,6 +362,8 @@ export function createDurableQueueRetentionGc(input: {
         skippedReason: 'occupied',
         batchesRun: 0,
         inboxDeleted: 0,
+        outboxDeleted: 0,
+        controlOperationsDeleted: 0,
         hasMore: false,
         errors: 0,
       };
@@ -347,6 +408,8 @@ export function createDurableQueueRetentionGc(input: {
           skippedReason: 'clock_unavailable',
           batchesRun: 0,
           inboxDeleted: 0,
+          outboxDeleted: 0,
+          controlOperationsDeleted: 0,
           hasMore: false,
           errors: 0,
         };
@@ -355,11 +418,19 @@ export function createDurableQueueRetentionGc(input: {
       const limitPerTable = Math.max(1, Math.min(5_000, options?.batchLimit ?? defaultBatchLimit));
       const maxBatches = Math.max(1, options?.maxBatchesPerPass ?? defaultMaxBatches);
       const inboxCompletedBefore = Math.max(0, sweepNow - inboxRetentionMs);
+      const outboxDeliveredBefore = Math.max(0, sweepNow - outboxRetentionMs);
+      const controlCompletedBefore = Math.max(0, sweepNow - controlRetentionMs);
 
       let batchesRun = 0;
       let inboxDeleted = 0;
+      let outboxDeleted = 0;
+      let controlOperationsDeleted = 0;
       let hasMore = false;
       let errors = 0;
+      let cursor: PruneTerminalCoordinationCursor | undefined;
+      let inboxActive = true;
+      let outboxActive = true;
+      let controlActive = true;
 
       for (let batch = 0; batch < maxBatches && !leaseLost; batch += 1) {
         if (!(await ensureLease())) break;
@@ -367,8 +438,11 @@ export function createDurableQueueRetentionGc(input: {
         try {
           res = await pruneFn({
             lease: activeLease,
-            inboxCompletedBefore,
+            ...(inboxActive ? { inboxCompletedBefore } : {}),
+            ...(outboxActive ? { outboxDeliveredBefore } : {}),
+            ...(controlActive ? { controlCompletedBefore } : {}),
             limitPerTable,
+            ...(cursor ? { cursor } : {}),
           });
         } catch (error) {
           errors += 1;
@@ -383,8 +457,17 @@ export function createDurableQueueRetentionGc(input: {
         }
         batchesRun += 1;
         inboxDeleted += res.inboxDeleted;
+        outboxDeleted += res.outboxDeleted ?? 0;
+        controlOperationsDeleted += res.controlOperationsDeleted ?? 0;
         hasMore = res.hasMore;
         if (!hasMore) break;
+        if (res.nextCursor !== undefined) {
+          cursor = res.nextCursor;
+          inboxActive = res.nextCursor.inbox !== undefined;
+          outboxActive = res.nextCursor.outbox !== undefined;
+          controlActive = res.nextCursor.controlOperations !== undefined;
+          if (!inboxActive && !outboxActive && !controlActive) break;
+        }
       }
 
       if (!leaseLost && (await ensureLease())) {
@@ -398,6 +481,8 @@ export function createDurableQueueRetentionGc(input: {
               type: DURABLE_QUEUE_RETENTION_TELEMETRY_TYPE,
               lastSweepAt: sweepNow,
               lastInboxDeleted: inboxDeleted,
+              lastOutboxDeleted: outboxDeleted,
+              lastControlOperationsDeleted: controlOperationsDeleted,
               lastHasMore: hasMore,
               lastErrors: errors,
             } as unknown as DurableJson,
@@ -417,6 +502,8 @@ export function createDurableQueueRetentionGc(input: {
         ...(leaseLost ? { skippedReason: 'lease_lost' as const } : {}),
         batchesRun,
         inboxDeleted,
+        outboxDeleted,
+        controlOperationsDeleted,
         hasMore,
         errors,
       };
@@ -436,6 +523,8 @@ export function startDurableQueueRetentionRuntime(input: {
   store: DurableCoordinationStore;
   ownerId: string;
   inboxRetentionMs?: number;
+  outboxRetentionMs?: number;
+  controlRetentionMs?: number;
   intervalMs?: number;
   initialDelayMs?: number;
   batchLimit?: number;
@@ -450,6 +539,8 @@ export function startDurableQueueRetentionRuntime(input: {
     store: input.store,
     ownerId: input.ownerId,
     ...(input.inboxRetentionMs !== undefined ? { inboxRetentionMs: input.inboxRetentionMs } : {}),
+    ...(input.outboxRetentionMs !== undefined ? { outboxRetentionMs: input.outboxRetentionMs } : {}),
+    ...(input.controlRetentionMs !== undefined ? { controlRetentionMs: input.controlRetentionMs } : {}),
     ...(input.batchLimit !== undefined ? { batchLimit: input.batchLimit } : {}),
     ...(input.maxBatchesPerPass !== undefined ? { maxBatchesPerPass: input.maxBatchesPerPass } : {}),
     ...(input.onWarn ? { onWarn: input.onWarn } : {}),
@@ -468,6 +559,8 @@ export function startDurableQueueRetentionRuntime(input: {
         supported: true,
         batchesRun: 0,
         inboxDeleted: 0,
+        outboxDeleted: 0,
+        controlOperationsDeleted: 0,
         hasMore: false,
         errors: 1,
       };

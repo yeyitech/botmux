@@ -12,6 +12,7 @@ const readLeaseCapability = process.argv.includes('--read-lease-capability');
 const deleteSessionCapability = process.argv.includes('--delete-session-capability');
 const deleteAuxiliaryCapability = process.argv.includes('--delete-auxiliary-capability');
 const readInboxStatusCapability = process.argv.includes('--read-inbox-status-capability');
+const readControlStatusCapability = process.argv.includes('--read-control-status-capability');
 const readQueueStatsCapability = process.argv.includes('--read-queue-stats-capability');
 const readQueueStatsOldShape = process.argv.includes('--read-queue-stats-old-shape');
 const pruneQueuesCapability = process.argv.includes('--prune-queues-capability');
@@ -76,6 +77,7 @@ lines.on('line', line => {
       ...(deleteSessionCapability ? ['deleteSession'] : []),
       ...(deleteAuxiliaryCapability ? ['deleteAuxiliaryState'] : []),
       ...(readInboxStatusCapability ? ['readInboxStatus'] : []),
+      ...(readControlStatusCapability ? ['readControlOperationStatus'] : []),
       ...(readQueueStatsCapability ? ['readCoordinationQueueStats'] : []),
       ...(pruneQueuesCapability ? ['pruneTerminalCoordinationRecords'] : []),
       ...(storeTimeCapability ? ['readStoreTime'] : []),
@@ -156,6 +158,19 @@ lines.on('line', line => {
     });
     return;
   }
+  if (request.method === 'readControlOperationStatus') {
+    const operationId = request.input;
+    send({
+      ...base,
+      type: 'result',
+      result: operationId === 'op-completed'
+        ? { operationId, sessionKey: 'session-a', state: 'completed', updatedAt: 200 }
+        : operationId === 'op-mismatched'
+          ? { operationId: 'op-other', sessionKey: 'session-a', state: 'completed', updatedAt: 200 }
+          : null,
+    });
+    return;
+  }
   if (request.method === 'readCoordinationQueueStats') {
     const outbox = readQueueStatsOldShape
       ? { pending: 1, reserved: 0, attempting: 1, ambiguous: 1, delivered: 20, oldestPendingAt: 98_000, oldestAmbiguousAt: 90_000 }
@@ -168,6 +183,7 @@ lines.on('line', line => {
         inbox: { queued: 2, claimed: 1, expiredClaims: 0, completed: 10, oldestQueuedAt: 95_000 },
         outbox,
         controlOperations: { pending: 0, attempting: 0, ambiguous: 0, completed: 5 },
+        tombstones: { inbox: 4, outbox: 2, controlOperations: 1 },
       },
     });
     return;
@@ -182,7 +198,16 @@ lines.on('line', line => {
         : {
             kind: 'pruned',
             inboxDeleted: 3,
+            outboxDeleted: 2,
+            controlOperationsDeleted: 1,
             hasMore: limit === 2,
+            ...(limit === 2
+              ? {
+                  nextCursor: {
+                    inbox: { completedAt: 100, eventId: 'evt-3' },
+                  },
+                }
+              : {}),
           },
     });
     return;

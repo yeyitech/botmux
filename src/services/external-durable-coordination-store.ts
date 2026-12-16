@@ -21,6 +21,7 @@ import type {
   DurableCoordinationQueueStats,
   DurableCoordinationStore,
   DurableControlOperationRecord,
+  DurableControlOperationStatus,
   DurableInboxEvent,
   DurableInboxStatus,
   DurableInsertResult,
@@ -338,6 +339,17 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
             const status = result as unknown as DurableInboxStatus;
             if (status.eventId !== eventId) {
               throw new Error('provider returned a mismatched inbox status');
+            }
+            return status;
+          }
+        : undefined;
+      this.readControlOperationStatus = response.capabilities?.includes('readControlOperationStatus')
+        ? async operationId => {
+            const result = await this.call('readControlOperationStatus', operationId);
+            if (result === null) return undefined;
+            const status = result as unknown as DurableControlOperationStatus;
+            if (status.operationId !== operationId) {
+              throw new Error('provider returned a mismatched control operation status');
             }
             return status;
           }
@@ -753,6 +765,8 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
       input,
     ) as unknown as ReconcileControlOperationResult;
   }
+
+  readControlOperationStatus?: (operationId: string) => Promise<DurableControlOperationStatus | undefined>;
 
   async readControlOperation(
     operationId: string,
