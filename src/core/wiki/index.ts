@@ -45,3 +45,14 @@ export {
   prepareSessionWikiPointer,
   validateCompiledWikiHostRoot,
 } from './pointer.js';
+
+export {
+  WIKI_AUDIT_DEFAULT_MAX_INBOX_BACKLOG,
+  WIKI_AUDIT_DEFAULT_MAX_PAGE_LINES,
+  auditCompiledWiki,
+  type WikiAuditFinding,
+  type WikiAuditFindingCode,
+  type WikiAuditOptions,
+  type WikiAuditReport,
+  type WikiAuditSummary,
+} from './audit.js';

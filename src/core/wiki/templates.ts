@@ -3,6 +3,7 @@ import {
   WIKI_L1_HARD_MAX_LINES,
   WIKI_PAGE_DIRS,
   WIKI_SCHEMA_VERSION,
+  type WikiFrontmatterV2Fields,
   type WikiPageType,
   type WikiTemplateId,
 } from './types.js';
@@ -12,6 +13,7 @@ export interface WikiStarterPageSpec {
   readonly filename: string;
   readonly title: string;
   readonly summary: string;
+  readonly v2?: WikiFrontmatterV2Fields;
   readonly body: string;
 }
 
@@ -27,7 +29,7 @@ function formatUtcDate(date: Date): string {
 }
 
 function renderFormalPage(spec: WikiStarterPageSpec, dateStr: string): string {
-  return [
+  const lines: string[] = [
     '---',
     `title: ${JSON.stringify(spec.title)}`,
     `type: ${spec.type}`,
@@ -35,13 +37,42 @@ function renderFormalPage(spec: WikiStarterPageSpec, dateStr: string): string {
     `summary: ${JSON.stringify(spec.summary)}`,
     'sources:',
     '  - "starter-template"',
-    '---',
-    '',
-    `# ${spec.title}`,
-    '',
-    spec.body.trim(),
-    '',
-  ].join('\n');
+  ];
+  const v2 = spec.v2;
+  if (v2) {
+    if (v2.aliases && v2.aliases.length > 0) {
+      lines.push('aliases:');
+      for (const alias of v2.aliases) {
+        lines.push(`  - ${JSON.stringify(alias)}`);
+      }
+    }
+    if (v2.status) {
+      lines.push(`status: ${v2.status}`);
+    }
+    if (v2.status === 'superseded' && v2.superseded_by) {
+      lines.push(`superseded_by: ${JSON.stringify(v2.superseded_by)}`);
+    }
+    if (v2.assumptions && v2.assumptions.length > 0) {
+      lines.push('assumptions:');
+      for (const assumption of v2.assumptions) {
+        lines.push(`  - ${JSON.stringify(assumption)}`);
+      }
+    }
+    if (v2.review_after) {
+      lines.push(`review_after: ${v2.review_after}`);
+    }
+    if (v2.owners && v2.owners.length > 0) {
+      lines.push('owners:');
+      for (const owner of v2.owners) {
+        lines.push(`  - ${JSON.stringify(owner)}`);
+      }
+    }
+    if (v2.scope) {
+      lines.push(`scope: ${JSON.stringify(v2.scope)}`);
+    }
+  }
+  lines.push('---', '', `# ${spec.title}`, '', spec.body.trim(), '');
+  return lines.join('\n');
 }
 
 function renderSchemaDoc(template: WikiTemplateId, dateStr: string): string {
@@ -72,6 +103,21 @@ function renderSchemaDoc(template: WikiTemplateId, dateStr: string): string {
     '- `updated`: last curation date in `YYYY-MM-DD` format',
     '- `summary`: single-line synthesis used to build L1 pointers',
     '- `sources` (optional): list of source references or note identifiers',
+    '- `aliases` (optional, v2): private codenames, shorthands, and disambiguation terms for L1 routing',
+    '- `status` (optional, v2): `active` (default), `deprecated`, or `superseded`',
+    '- `superseded_by` (optional, v2): wiki-root-relative path to the active replacement page when `status: superseded`',
+    '- `assumptions` (optional, v2): falsifiable premises under which a decision or exception holds',
+    '- `review_after` (optional, v2): `YYYY-MM-DD` date after which the page should be re-verified',
+    '- `owners` (optional, v2): role names or team handles responsible for keeping this page current',
+    '- `scope` (optional, v2): narrow boundary where this rule applies (e.g. `personal:default`, `service:gateway`)',
+    '',
+    '## Model-Invariant Context Rules',
+    '',
+    'Only compile high-private-entropy context that stronger future models still cannot guess from public pretraining:',
+    '- **Grounding**: private entity names, aliases, repo/environment mappings, and ownership boundaries.',
+    '- **Commitments**: recorded decisions, non-obvious trade-offs, and the assumptions that would invalidate them.',
+    '- **Local Exceptions**: environment quirks, red lines, and verified pitfalls that override generic best practices.',
+    '- **Live Boundaries**: explicit `status` and `superseded_by` links so stale rules never outrank current truth.',
     '',
     '## Operating Rules',
     '',
@@ -166,13 +212,18 @@ function getStarterPages(template: WikiTemplateId): readonly WikiStarterPageSpec
           type: 'preference',
           filename: 'working-style.md',
           title: 'Working Style & Communication Preferences',
-          summary: 'Personal defaults for clarity, review depth, and decision communication.',
+          summary: 'Model-agnostic personal defaults for judgment, review depth, and red lines.',
+          v2: {
+            aliases: ['Personal-Defaults', 'Style-Guide'],
+            status: 'active',
+            scope: 'personal:default',
+          },
           body: [
             '## Defaults',
             '',
             '- Lead with conclusions, trade-offs, and concrete next steps before background detail.',
-            '- Capture fleeting ideas as short inbox notes rather than editing formal pages mid-task.',
-            '- Keep long-lived notes concise and link related areas instead of duplicating context.',
+            '- Record only non-obvious personal preferences, private vocabulary, and red lines (skip generic textbook advice).',
+            '- Capture fleeting observations in `inbox/` first and promote durable rules during curation.',
             '',
             '## Related',
             '',
@@ -183,12 +234,17 @@ function getStarterPages(template: WikiTemplateId): readonly WikiStarterPageSpec
           type: 'topic',
           filename: 'current-focus.md',
           title: 'Current Focus Areas',
-          summary: 'Active personal goals, recurring themes, and open questions under review.',
+          summary: 'Active personal mainlines, private project aliases, and open judgment calls.',
+          v2: {
+            aliases: ['Active-Focus', 'Current-Priorities'],
+            status: 'active',
+            scope: 'personal:active',
+          },
           body: [
             '## Active Themes',
             '',
-            '- Track 2 to 3 priority themes here and archive completed items into dated notes.',
-            '- Record durable takeaways as dedicated topic, decision, or pattern pages.',
+            '- Track 2 to 3 active mainlines with their private codenames, repo paths, and success criteria.',
+            '- Retire completed or superseded themes explicitly via `status: superseded` and `superseded_by`.',
             '',
             '## Related',
             '',
@@ -202,11 +258,17 @@ function getStarterPages(template: WikiTemplateId): readonly WikiStarterPageSpec
           type: 'entity',
           filename: 'team-charter.md',
           title: 'Team Charter & Ownership Map',
-          summary: 'Shared scope, role boundaries, and communication cadence for the team.',
+          summary: 'Shared scope, private system aliases, and role ownership boundaries for the team.',
+          v2: {
+            aliases: ['Team-Charter', 'Ownership-Map'],
+            status: 'active',
+            owners: ['team-maintainers'],
+            scope: 'team:shared',
+          },
           body: [
             '## Scope',
             '',
-            '- Document core deliverables, cross-functional interfaces, and review expectations here.',
+            '- Map internal codenames, service ownership, release channels, and escalation paths here.',
             '- Use role titles and shared aliases rather than raw private IM identifiers.',
             '',
             '## Related',
@@ -218,12 +280,19 @@ function getStarterPages(template: WikiTemplateId): readonly WikiStarterPageSpec
           type: 'decision',
           filename: 'collaboration-principles.md',
           title: 'Core Collaboration Decisions',
-          summary: 'Standing team decisions covering reviews, documentation, and handoffs.',
+          summary: 'Standing team commitments with explicit owners, scope, and revisit assumptions.',
+          v2: {
+            aliases: ['Collaboration-Decisions', 'Team-Agreements'],
+            status: 'active',
+            assumptions: ['Team shares a single read-only compiled wiki as institutional source of truth'],
+            owners: ['team-maintainers'],
+            scope: 'team:shared',
+          },
           body: [
             '## Standing Agreements',
             '',
-            '- Record significant trade-offs with context, chosen option, and revisit triggers.',
-            '- Promote recurring lessons from inbox notes into formal patterns during periodic curation.',
+            '- Record significant trade-offs with context, chosen option, owners, and falsifiable assumptions.',
+            '- Supersede obsolete decisions via `status: superseded` + `superseded_by` instead of silent edits.',
             '',
             '## Related',
             '',
@@ -238,6 +307,11 @@ function getStarterPages(template: WikiTemplateId): readonly WikiStarterPageSpec
           filename: 'research-agenda.md',
           title: 'Research Agenda & Open Questions',
           summary: 'Primary hypotheses, evaluation criteria, and unresolved questions guiding study.',
+          v2: {
+            aliases: ['Research-Agenda'],
+            status: 'active',
+            scope: 'research:active',
+          },
           body: [
             '## Inquiry Tracks',
             '',
@@ -254,6 +328,11 @@ function getStarterPages(template: WikiTemplateId): readonly WikiStarterPageSpec
           filename: 'literature-synthesis.md',
           title: 'Literature & Experiment Synthesis Pattern',
           summary: 'Repeatable method for distilling papers, experiments, and comparisons into durable notes.',
+          v2: {
+            aliases: ['Synthesis-Pattern'],
+            status: 'active',
+            scope: 'research:workflow',
+          },
           body: [
             '## Method',
             '',

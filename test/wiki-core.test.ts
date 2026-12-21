@@ -20,6 +20,7 @@ import { dirname, join } from 'node:path';
 import MarkdownIt from 'markdown-it';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  auditCompiledWiki,
   compileWikiIndexMarkdown,
   initCompiledWiki,
   lintCompiledWiki,
@@ -3102,7 +3103,8 @@ describe('compileWikiIndexMarkdown', () => {
     const preview = compileWikiIndexMarkdown(root);
     expect(preview.written).toBe(false);
     expect(preview.lexiconOmitted).toBe(false);
-    expect(preview.aliasEntries).toBe(2);
+    // 2 team starter pages with v2 aliases + 2 added active pages with aliases
+    expect(preview.aliasEntries).toBe(4);
     expect(preview.commitmentsCount).toBeGreaterThanOrEqual(1);
     expect(preview.retiredCount).toBe(1);
     expect(preview.content).toContain('## Private Lexicon & Aliases');
@@ -3580,5 +3582,158 @@ describe('prepareSessionWikiPointer', () => {
     });
     expect(afterUpdate.pointer).not.toBeNull();
     expect(afterUpdate.pointer!.fingerprint).not.toBe(beforeFp);
+  });
+});
+
+describe('auditCompiledWiki & v2 model-invariant starter templates', () => {
+  it.each(WIKI_TEMPLATES)(
+    'starter template %s includes v2 private grounding metadata and audits cleanly with zero findings',
+    (template: WikiTemplateId) => {
+      const root = join(createTempDir(), `wiki-v2-template-${template}`);
+      const fixedNow = new Date('2026-12-21T00:00:00Z');
+      initCompiledWiki(root, { template, now: fixedNow });
+
+      const schema = readFileSync(join(root, 'SCHEMA.md'), 'utf8');
+      expect(schema).toContain('## Model-Invariant Context Rules');
+      expect(schema).toContain('`superseded_by`');
+
+      const audit = auditCompiledWiki(root, { now: fixedNow });
+      expect(audit.ok).toBe(true);
+      expect(audit.summary.totalFormalPages).toBe(2);
+      expect(audit.summary.byStatus).toEqual({ active: 2, deprecated: 0, superseded: 0 });
+      expect(audit.summary.withAliases).toBe(2);
+      expect(audit.summary.withScope).toBe(2);
+      expect(audit.summary.ungroundedActivePages).toBe(0);
+      expect(audit.summary.overdueReviews).toBe(0);
+      expect(audit.summary.oversizedFormalPages).toBe(0);
+      expect(audit.findings).toEqual([]);
+      if (template === 'team') {
+        expect(audit.summary.withOwners).toBe(2);
+        expect(audit.summary.withAssumptions).toBe(1);
+      }
+    },
+  );
+
+  it('reports lifecycle breakdown, overdue review_after, ungrounded/unfalsifiable decisions, oversized pages, and inbox backlog', () => {
+    const root = join(createTempDir(), 'wiki-audit-health');
+    initCompiledWiki(root, { template: 'personal' });
+
+    // 1. Active decision missing both assumptions and review_after AND lacking all grounding metadata
+    writeFileSync(
+      join(root, 'decisions', 'ungrounded.md'),
+      [
+        '---',
+        'title: "Generic Textbook Notes"',
+        'type: decision',
+        'updated: 2026-12-20',
+        'summary: "No aliases, scope, owners, assumptions, or review_after"',
+        '---',
+        '',
+        '# Generic Textbook Notes',
+        '',
+        ...Array.from({ length: 45 }, (_, i) => `- filler line ${i + 1}`),
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    // 2. Active decision with overdue review_after
+    writeFileSync(
+      join(root, 'decisions', 'overdue.md'),
+      [
+        '---',
+        'title: "Overdue Release Freeze"',
+        'type: decision',
+        'updated: 2026-12-01',
+        'summary: "Freeze policy awaiting review"',
+        'status: active',
+        'review_after: 2026-12-10',
+        'scope: "release:prod"',
+        '---',
+        '',
+        '# Overdue Release Freeze',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    // 3. Superseded decision pointing to active overdue.md (must NOT trigger overdue or ungrounded)
+    writeFileSync(
+      join(root, 'decisions', 'legacy.md'),
+      [
+        '---',
+        'title: "Legacy Freeze"',
+        'type: decision',
+        'updated: 2026-11-01',
+        'summary: "Superseded freeze policy"',
+        'status: superseded',
+        'superseded_by: "decisions/overdue.md"',
+        'review_after: 2026-11-15',
+        '---',
+        '',
+        '# Legacy Freeze',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    // 4. Deprecated pattern (retired status counted cleanly)
+    writeFileSync(
+      join(root, 'patterns', 'old-hook.md'),
+      [
+        '---',
+        'title: "Old Hook"',
+        'type: pattern',
+        'updated: 2026-11-10',
+        'summary: "Deprecated pattern"',
+        'status: deprecated',
+        '---',
+        '',
+        '# Old Hook',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    compileWikiIndexMarkdown(root, { write: true });
+
+    // Add 3 inbox notes to trip maxInboxBacklog: 2
+    for (let i = 1; i <= 3; i += 1) {
+      writeWikiInboxNote(root, {
+        source: 'audit-test',
+        entity: `topic-${i}`,
+        title: `Pending note ${i}`,
+        body: 'Raw observation awaiting curation.',
+        createdAt: `2026-12-20T0${i}:00:00Z`,
+      });
+    }
+
+    const report = auditCompiledWiki(root, {
+      now: new Date('2026-12-21T00:00:00Z'),
+      maxPageLines: 30,
+      maxInboxBacklog: 2,
+    });
+
+    expect(report.ok).toBe(true);
+    expect(report.summary.totalFormalPages).toBe(6);
+    expect(report.summary.byStatus).toEqual({ active: 4, deprecated: 1, superseded: 1 });
+    expect(report.summary.overdueReviews).toBe(1);
+    expect(report.summary.ungroundedActivePages).toBe(1);
+    expect(report.summary.oversizedFormalPages).toBe(1);
+    expect(report.summary.inboxBacklog).toBe(3);
+
+    const codes = report.findings.map((f) => f.code);
+    expect(codes).toContain('overdue_review');
+    expect(codes).toContain('missing_decision_assumptions');
+    expect(codes).toContain('missing_grounding');
+    expect(codes).toContain('oversized_page');
+    expect(codes).toContain('inbox_backlog');
+    // Retired superseded page must not trigger overdue_review
+    expect(report.findings.some((f) => f.file === 'decisions/legacy.md')).toBe(false);
+
+    // Nonexistent directory fails closed without throwing
+    const missing = auditCompiledWiki(join(root, 'does-not-exist'));
+    expect(missing.ok).toBe(false);
+    expect(missing.summary.totalFormalPages).toBe(0);
   });
 });

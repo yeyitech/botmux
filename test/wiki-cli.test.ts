@@ -612,7 +612,8 @@ describe('runWikiCommand end-to-end', () => {
     };
     expect(previewJson.ok).toBe(true);
     expect(previewJson.written).toBe(false);
-    expect(previewJson.aliasEntries).toBe(1);
+    // 2 team starter pages with v2 aliases + 1 added rule-1 page
+    expect(previewJson.aliasEntries).toBe(3);
     expect(previewJson.content).toContain('`lease-rule` → `decisions/rule-1.md`');
     expect(readFileSync(join(wikiDir, 'index.md'), 'utf8')).toBe(indexBefore);
 
@@ -638,5 +639,69 @@ describe('runWikiCommand end-to-end', () => {
     expect(writeJson.written).toBe(true);
     expect(writeJson.lint.ok).toBe(true);
     expect(readFileSync(join(wikiDir, 'index.md'), 'utf8')).toContain('## Private Lexicon & Aliases');
+  });
+
+  it('supports read-only audit subcommand (human + --json + threshold flags + allowed inside session)', async () => {
+    const base = makeTempDir();
+    const wikiDir = join(base, 'audit-cli-wiki');
+    const fixedNow = () => new Date('2026-12-21T00:00:00Z');
+    expect((await captureRun(['init', wikiDir, '--template', 'team'], { now: fixedNow })).code).toBe(0);
+
+    expect(
+      parseWikiCommandArgs(['audit', wikiDir, '--max-page-lines', '120', '--max-inbox', '5', '--no-strict-privacy', '--json']),
+    ).toEqual({
+      action: 'audit',
+      wikiDir,
+      strictPrivacy: false,
+      maxPageLines: 120,
+      maxInboxBacklog: 5,
+      json: true,
+    });
+    expect(() => parseWikiCommandArgs(['lint', wikiDir, '--max-page-lines', '120'])).toThrow(/only valid for audit/);
+    expect(() => parseWikiCommandArgs(['audit', wikiDir, '--max-page-lines', '5'])).toThrow(/between 10 and 10000/);
+
+    // Allowed inside blocked session because audit is strictly read-only.
+    const passText = await captureRun(['audit', wikiDir], { isBlockedInSession: true, now: fixedNow });
+    expect(passText.code).toBe(0);
+    expect(passText.stdout.join('\n')).toContain('Wiki audit: PASS');
+    expect(passText.stdout.join('\n')).toContain('active=2');
+
+    // Add an ungrounded + overdue page and verify JSON findings.
+    writeFileSync(
+      join(wikiDir, 'decisions', 'stale.md'),
+      [
+        '---',
+        'title: "Stale Decision"',
+        'type: decision',
+        'updated: 2026-12-01',
+        'summary: "Needs review"',
+        'review_after: 2026-12-10',
+        '---',
+        '',
+        '# Stale Decision',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    expect((await captureRun(['build-index', wikiDir, '--write'])).code).toBe(0);
+
+    const jsonRes = await captureRun(['audit', wikiDir, '--json'], { isBlockedInSession: true, now: fixedNow });
+    expect(jsonRes.code).toBe(0);
+    const parsed = JSON.parse(jsonRes.stdout.join('\n')) as {
+      ok: boolean;
+      summary: { overdueReviews: number; ungroundedActivePages: number };
+      findings: Array<{ code: string }>;
+    };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.summary.overdueReviews).toBe(1);
+    expect(parsed.summary.ungroundedActivePages).toBe(1);
+    expect(parsed.findings.map((f) => f.code)).toContain('overdue_review');
+    expect(parsed.findings.map((f) => f.code)).toContain('missing_grounding');
+
+    // Broken wiki fails lint -> audit exits with code 1.
+    writeFileSync(join(wikiDir, 'index.md'), '# broken\n', 'utf8');
+    const failRes = await captureRun(['audit', wikiDir], { now: fixedNow });
+    expect(failRes.code).toBe(1);
+    expect(failRes.stdout.join('\n')).toContain('Wiki audit: FAIL');
   });
 });

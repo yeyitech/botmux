@@ -1,15 +1,19 @@
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import {
+  WIKI_AUDIT_DEFAULT_MAX_INBOX_BACKLOG,
+  WIKI_AUDIT_DEFAULT_MAX_PAGE_LINES,
   WIKI_INBOX_KINDS,
   WIKI_L1_HARD_MAX_BYTES,
   WIKI_L1_HARD_MAX_LINES,
   WIKI_TEMPLATES,
+  auditCompiledWiki,
   compileWikiIndexMarkdown,
   initCompiledWiki,
   lintCompiledWiki,
   renderWikiL1Index,
   writeWikiInboxNote,
+  type WikiAuditReport,
   type WikiBuildIndexResult,
   type WikiInboxKind,
   type WikiInboxNoteInput,
@@ -38,6 +42,7 @@ const WIKI_USAGE = [
   '         [--kind entity|topic|decision|preference|pattern|human_feedback|corrected]',
   '         [--ref <ref>] [--confidence low|medium|high] [--json]',
   '       botmux wiki lint <dir> [--no-strict-privacy] [--json]',
+  '       botmux wiki audit <dir> [--max-page-lines <n>] [--max-inbox <n>] [--no-strict-privacy] [--json]',
   '       botmux wiki index <dir> [--entity <e>] [--max-lines <n>] [--max-bytes <n>] [--json]',
   '       botmux wiki build-index <dir> [--write] [--max-lines <n>] [--max-bytes <n>] [--json]',
   '       botmux wiki --help',
@@ -85,6 +90,14 @@ export type WikiCommand =
       maxLines?: number;
       maxBytes?: number;
       json: boolean;
+    }
+  | {
+      action: 'audit';
+      wikiDir: string;
+      strictPrivacy: boolean;
+      maxPageLines?: number;
+      maxInboxBacklog?: number;
+      json: boolean;
     };
 
 export interface WikiCommandExecutionResult {
@@ -112,6 +125,8 @@ const VALUE_FLAGS = new Set([
   '--confidence',
   '--max-lines',
   '--max-bytes',
+  '--max-page-lines',
+  '--max-inbox',
 ]);
 
 const FREE_TEXT_VALUE_FLAGS = new Set([
@@ -227,6 +242,7 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
     action !== 'init' &&
     action !== 'inbox' &&
     action !== 'lint' &&
+    action !== 'audit' &&
     action !== 'index' &&
     action !== 'build-index'
   ) {
@@ -248,6 +264,8 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
   const indexEntities: string[] = [];
   let maxLines: number | undefined;
   let maxBytes: number | undefined;
+  let maxPageLines: number | undefined;
+  let maxInboxBacklog: number | undefined;
   const positional: string[] = [];
   let endOfOptions = false;
 
@@ -279,7 +297,9 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
       continue;
     }
     if (raw === '--no-strict-privacy') {
-      if (action !== 'lint') throw new Error('--no-strict-privacy is only valid for lint');
+      if (action !== 'lint' && action !== 'audit') {
+        throw new Error('--no-strict-privacy is only valid for lint or audit');
+      }
       strictPrivacy = false;
       continue;
     }
@@ -367,6 +387,20 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
           maxBytes = parsePositiveInt(value, '--max-bytes', 32, WIKI_L1_HARD_MAX_BYTES);
           break;
         }
+        case '--max-page-lines': {
+          if (action !== 'audit') {
+            throw new Error('--max-page-lines is only valid for audit');
+          }
+          maxPageLines = parsePositiveInt(value, '--max-page-lines', 10, 10_000);
+          break;
+        }
+        case '--max-inbox': {
+          if (action !== 'audit') {
+            throw new Error('--max-inbox is only valid for audit');
+          }
+          maxInboxBacklog = parsePositiveInt(value, '--max-inbox', 0, 10_000);
+          break;
+        }
       }
       continue;
     }
@@ -416,6 +450,17 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
       action: 'lint',
       wikiDir,
       strictPrivacy,
+      json,
+    };
+  }
+
+  if (action === 'audit') {
+    return {
+      action: 'audit',
+      wikiDir,
+      strictPrivacy,
+      ...(maxPageLines !== undefined ? { maxPageLines } : {}),
+      ...(maxInboxBacklog !== undefined ? { maxInboxBacklog } : {}),
       json,
     };
   }
@@ -493,6 +538,27 @@ function formatBuildIndexOutput(result: WikiBuildIndexResult): string {
   ].join('\n');
 }
 
+function formatAuditOutput(report: WikiAuditReport): string {
+  const { summary, lint, findings } = report;
+  const lines: string[] = [
+    `Wiki audit: ${report.ok ? 'PASS' : 'FAIL'} `
+      + `(lintErrors=${lint.errors.length}, lintWarnings=${lint.warnings.length}, findings=${findings.length})`,
+    `Pages: total=${summary.totalFormalPages} `
+      + `(active=${summary.byStatus.active}, deprecated=${summary.byStatus.deprecated}, superseded=${summary.byStatus.superseded}); `
+      + `grounding(aliases=${summary.withAliases}, owners=${summary.withOwners}, scope=${summary.withScope}, assumptions=${summary.withAssumptions})`,
+    `Health: overdueReviews=${summary.overdueReviews}, ungroundedActive=${summary.ungroundedActivePages}, `
+      + `oversizedPages=${summary.oversizedFormalPages}, inboxBacklog=${summary.inboxBacklog}`,
+  ];
+  for (const error of lint.errors) {
+    lines.push(`  ERROR: ${error}`);
+  }
+  for (const finding of findings) {
+    const tag = finding.severity === 'warn' ? 'WARN' : 'INFO';
+    lines.push(`  ${tag} [${finding.code}]: ${finding.message}`);
+  }
+  return lines.join('\n');
+}
+
 export function executeWikiCommand(
   command: WikiCommand,
   opts?: Pick<WikiCommandRunOptions, 'isBlockedInSession' | 'now'>,
@@ -557,12 +623,29 @@ export function executeWikiCommand(
   if (command.action === 'lint') {
     const report = lintCompiledWiki(wikiDir, {
       strictPrivacy: command.strictPrivacy,
+      ...(opts?.now ? { now: opts.now() } : {}),
     });
     const data = { ...report };
     return {
       exitCode: report.ok ? 0 : 1,
       data,
       output: command.json ? JSON.stringify(data) : formatLintOutput(report),
+      stream: 'stdout',
+    };
+  }
+
+  if (command.action === 'audit') {
+    const report = auditCompiledWiki(wikiDir, {
+      strictPrivacy: command.strictPrivacy,
+      maxPageLines: command.maxPageLines ?? WIKI_AUDIT_DEFAULT_MAX_PAGE_LINES,
+      maxInboxBacklog: command.maxInboxBacklog ?? WIKI_AUDIT_DEFAULT_MAX_INBOX_BACKLOG,
+      ...(opts?.now ? { now: opts.now() } : {}),
+    });
+    const data = { ...report };
+    return {
+      exitCode: report.ok ? 0 : 1,
+      data,
+      output: command.json ? JSON.stringify(data) : formatAuditOutput(report),
       stream: 'stdout',
     };
   }
