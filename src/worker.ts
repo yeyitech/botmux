@@ -4231,7 +4231,7 @@ function resolveWorkerDarwinWikiReadonlyRoots(
     promptInjection: cfg.promptInjection,
     extraDenyRoots,
   }).pointer;
-  return pointer ? [pointer.readonlyRoot] : [];
+  return pointer ? [...(pointer.readonlyRoots ?? [pointer.readonlyRoot])] : [];
 }
 
 function buildWorkerDarwinIsolationPolicyDigest(opts: {

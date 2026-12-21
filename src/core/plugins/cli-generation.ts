@@ -229,7 +229,7 @@ export function prepareCliPluginGeneration(opts: {
   if (wikiPointer) {
     wikiIndexFingerprint = wikiUsesClaudeSystemPrompt ? undefined : wikiPointer.fingerprint;
     wikiSystemPrompt = wikiUsesClaudeSystemPrompt ? wikiPointer.promptBlock : undefined;
-    wikiReadonlyRoots = [wikiPointer.readonlyRoot];
+    wikiReadonlyRoots = [...(wikiPointer.readonlyRoots ?? [wikiPointer.readonlyRoot])];
     wikiRoot = wikiPointer.canonicalRoot;
     wikiIndexPath = wikiPointer.canonicalIndexPath;
     const wikiUnchanged = !wikiUsesClaudeSystemPrompt && opts.replacesPriorGeneration

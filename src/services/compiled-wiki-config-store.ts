@@ -402,6 +402,20 @@ export async function updateBotCompiledWikiConfig(
           : 'invalid_compiled_wiki',
       };
     }
+    for (const sub of normalized.subscriptions ?? []) {
+      const subCheck = validateCompiledWikiHostRoot(sub.root, {
+        homeDir,
+        extraDenyRoots,
+      });
+      if (!subCheck.ok) {
+        return {
+          ok: false,
+          reason: subCheck.reason === 'wiki_root_denied'
+            ? 'compiled_wiki_denied_root'
+            : 'invalid_compiled_wiki',
+        };
+      }
+    }
   }
 
   const effectiveHomeDir = opts?.homeDir ?? homedir();

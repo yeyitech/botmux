@@ -34,6 +34,8 @@ import {
 const READ_OVERHEAD_BYTES = 1024;
 const INSTRUCTION_TEXT =
   'This is the read-only L1 index of the Compiled Wiki. Load individual L2 pages under root on demand; never write directly to formal pages.';
+const SUBSCRIPTION_INSTRUCTION_TEXT =
+  'This is a read-only subscribed base Compiled Wiki layer (e.g. Team Wiki). Primary wiki commitments take precedence on conflict; load L2 pages under root on demand and never write directly to formal pages.';
 const TAG_BREAKOUT_RE = /<(\s*\/?\s*(?:botmux_[a-z0-9_]+|instruction)\b)/gi;
 const WINDOWS_DRIVE_PATH_RE = /^[A-Za-z]:[\\/]/;
 const WINDOWS_DRIVE_ROOT_ONLY_RE = /^[A-Za-z]:[\\/]*$/;
@@ -491,33 +493,32 @@ function resolveBoundedLimit(
   return Math.min(hardMax, Math.max(1, Math.floor(rawValue)));
 }
 
-/**
- * Safely prepares a read-only SessionStart L1 wiki pointer block with strict
- * root validation, deny-root & ancestor containment, `O_NOFOLLOW | O_NONBLOCK`
- * symlink & FIFO rejection, deterministic line/UTF-8-byte truncation, XML
- * tag-breakout escaping, and SHA-256 content fingerprinting.
- */
-export function prepareSessionWikiPointer(opts: {
-  config?: CompiledWikiConfig;
-  promptInjection?: 'default' | 'none';
-  homeDir?: string;
-  extraDenyRoots?: readonly string[];
-}): PrepareWikiPointerResult {
-  if (!opts.config || opts.promptInjection === 'none') {
-    return { pointer: null, diagnostics: [] };
-  }
+interface LoadedWikiIndexLayer {
+  readonly canonicalRoot: string;
+  readonly canonicalIndexPath: string;
+  readonly finalBody: string;
+  readonly lines: number;
+  readonly bytes: number;
+  readonly truncated: boolean;
+}
 
-  const validatedRoot = validateWikiRootSyntax(opts.config.root);
+function loadValidatedWikiIndexLayer(opts: {
+  rawRoot: string;
+  maxLines: number;
+  maxBytes: number;
+  home: string;
+  extraDenyRoots?: readonly string[];
+}): { ok: true; layer: LoadedWikiIndexLayer } | { ok: false; reason: string } {
+  const validatedRoot = validateWikiRootSyntax(opts.rawRoot);
   if (
     !validatedRoot ||
     (process.platform !== 'win32' && WINDOWS_DRIVE_PATH_RE.test(validatedRoot))
   ) {
-    return { pointer: null, diagnostics: ['wiki_root_invalid'] };
+    return { ok: false, reason: 'wiki_root_invalid' };
   }
 
-  const home = opts.homeDir ?? homedir();
   const expandedRoot = validatedRoot.startsWith('~/')
-    ? join(home, validatedRoot.slice(2))
+    ? join(opts.home, validatedRoot.slice(2))
     : validatedRoot;
 
   // Use the same physical, engine-independent resolver as host-root validation
@@ -525,27 +526,27 @@ export function prepareSessionWikiPointer(opts: {
   // payload containing '..' on Node and yield a lexical shadow path.
   const safeCanonicalRoot = canonicalizeMaybeMissing(expandedRoot);
   if (safeCanonicalRoot === null) {
-    return { pointer: null, diagnostics: ['wiki_root_invalid'] };
+    return { ok: false, reason: 'wiki_root_invalid' };
   }
   const canonicalRoot = safeCanonicalRoot;
 
   try {
     if (!statSync(canonicalRoot).isDirectory()) {
-      return { pointer: null, diagnostics: ['wiki_root_not_directory'] };
+      return { ok: false, reason: 'wiki_root_not_directory' };
     }
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === 'ENOENT') {
-      return { pointer: null, diagnostics: ['wiki_root_missing'] };
+      return { ok: false, reason: 'wiki_root_missing' };
     }
     if (code === 'ENOTDIR') {
-      return { pointer: null, diagnostics: ['wiki_root_not_directory'] };
+      return { ok: false, reason: 'wiki_root_not_directory' };
     }
-    return { pointer: null, diagnostics: ['wiki_root_invalid'] };
+    return { ok: false, reason: 'wiki_root_invalid' };
   }
 
-  if (isDeniedWikiRoot(expandedRoot, canonicalRoot, home, opts.extraDenyRoots)) {
-    return { pointer: null, diagnostics: ['wiki_root_denied'] };
+  if (isDeniedWikiRoot(expandedRoot, canonicalRoot, opts.home, opts.extraDenyRoots)) {
+    return { ok: false, reason: 'wiki_root_denied' };
   }
 
   const canonicalIndexPath = join(canonicalRoot, 'index.md');
@@ -555,14 +556,14 @@ export function prepareSessionWikiPointer(opts: {
   if (noFollowFlag === 0) {
     try {
       if (lstatSync(canonicalIndexPath).isSymbolicLink()) {
-        return { pointer: null, diagnostics: ['wiki_index_symlink_rejected'] };
+        return { ok: false, reason: 'wiki_index_symlink_rejected' };
       }
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === 'ENOENT') {
-        return { pointer: null, diagnostics: ['wiki_index_missing'] };
+        return { ok: false, reason: 'wiki_index_missing' };
       }
-      return { pointer: null, diagnostics: ['wiki_index_unreadable'] };
+      return { ok: false, reason: 'wiki_index_unreadable' };
     }
   }
 
@@ -572,39 +573,28 @@ export function prepareSessionWikiPointer(opts: {
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === 'ELOOP' || code === 'EMLINK') {
-      return { pointer: null, diagnostics: ['wiki_index_symlink_rejected'] };
+      return { ok: false, reason: 'wiki_index_symlink_rejected' };
     }
     if (code === 'ENOENT') {
-      return { pointer: null, diagnostics: ['wiki_index_missing'] };
+      return { ok: false, reason: 'wiki_index_missing' };
     }
     if (code === 'ENXIO') {
-      return { pointer: null, diagnostics: ['wiki_index_not_file'] };
+      return { ok: false, reason: 'wiki_index_not_file' };
     }
-    return { pointer: null, diagnostics: ['wiki_index_unreadable'] };
+    return { ok: false, reason: 'wiki_index_unreadable' };
   }
-
-  const maxLines = resolveBoundedLimit(
-    opts.config.maxIndexLines,
-    WIKI_L1_DEFAULT_MAX_LINES,
-    WIKI_L1_HARD_MAX_LINES,
-  );
-  const maxBytes = resolveBoundedLimit(
-    opts.config.maxIndexBytes,
-    WIKI_L1_DEFAULT_MAX_BYTES,
-    WIKI_L1_HARD_MAX_BYTES,
-  );
 
   let rawText: string;
   let hitReadLimit: boolean;
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) {
-      return { pointer: null, diagnostics: ['wiki_index_not_file'] };
+      return { ok: false, reason: 'wiki_index_not_file' };
     }
     if (realpathSync(dirname(canonicalIndexPath)) !== canonicalRoot) {
-      return { pointer: null, diagnostics: ['wiki_index_symlink_rejected'] };
+      return { ok: false, reason: 'wiki_index_symlink_rejected' };
     }
-    const readOutcome = readBoundedFromFd(fd, maxBytes + READ_OVERHEAD_BYTES);
+    const readOutcome = readBoundedFromFd(fd, opts.maxBytes + READ_OVERHEAD_BYTES);
     rawText = readOutcome.buffer.toString('utf8');
     hitReadLimit = readOutcome.hitLimit;
   } finally {
@@ -619,13 +609,13 @@ export function prepareSessionWikiPointer(opts: {
 
   let truncated = hitReadLimit;
   let selectedLines = allLines;
-  if (allLines.length > maxLines) {
-    selectedLines = allLines.slice(0, maxLines);
+  if (allLines.length > opts.maxLines) {
+    selectedLines = allLines.slice(0, opts.maxLines);
     truncated = true;
   }
 
   const joined = selectedLines.join('\n');
-  const byteClipped = truncateUtf8Bytes(joined, maxBytes);
+  const byteClipped = truncateUtf8Bytes(joined, opts.maxBytes);
   if (byteClipped.truncated) {
     truncated = true;
   }
@@ -634,30 +624,162 @@ export function prepareSessionWikiPointer(opts: {
   const lines = countWikiLines(finalBody);
   const bytes = Buffer.byteLength(finalBody, 'utf8');
 
-  const escapedBody = escapePromptBodyTags(finalBody);
-  const openTag =
-    `<botmux_wiki_index root="${escapeXmlAttr(canonicalRoot)}" ` +
-    `index="${escapeXmlAttr(canonicalIndexPath)}" ` +
-    `lines="${lines}" truncated="${truncated ? 'true' : 'false'}">`;
-  const instructionTag = `<instruction>${INSTRUCTION_TEXT}</instruction>`;
-  const promptBlock =
-    escapedBody.length > 0
-      ? `${openTag}\n${instructionTag}\n${escapedBody}\n</botmux_wiki_index>`
-      : `${openTag}\n${instructionTag}\n</botmux_wiki_index>`;
-
-  const fingerprint = createHash('sha256').update(promptBlock, 'utf8').digest('hex');
-  const diagnostics = truncated ? ['wiki_index_truncated'] : [];
-
   return {
-    pointer: {
+    ok: true,
+    layer: {
       canonicalRoot,
       canonicalIndexPath,
-      promptBlock,
-      fingerprint,
-      readonlyRoot: canonicalRoot,
+      finalBody,
       lines,
       bytes,
       truncated,
+    },
+  };
+}
+
+/**
+ * Safely prepares a read-only SessionStart L1 wiki pointer block with strict
+ * root validation, deny-root & ancestor containment, `O_NOFOLLOW | O_NONBLOCK`
+ * symlink & FIFO rejection, deterministic line/UTF-8-byte truncation, XML
+ * tag-breakout escaping, optional layered read-only subscriptions (e.g. Personal
+ * Wiki subscribing to Team Wiki), and SHA-256 content fingerprinting.
+ */
+export function prepareSessionWikiPointer(opts: {
+  config?: CompiledWikiConfig;
+  promptInjection?: 'default' | 'none';
+  homeDir?: string;
+  extraDenyRoots?: readonly string[];
+}): PrepareWikiPointerResult {
+  if (!opts.config || opts.promptInjection === 'none') {
+    return { pointer: null, diagnostics: [] };
+  }
+
+  const home = opts.homeDir ?? homedir();
+  const maxLines = resolveBoundedLimit(
+    opts.config.maxIndexLines,
+    WIKI_L1_DEFAULT_MAX_LINES,
+    WIKI_L1_HARD_MAX_LINES,
+  );
+  const maxBytes = resolveBoundedLimit(
+    opts.config.maxIndexBytes,
+    WIKI_L1_DEFAULT_MAX_BYTES,
+    WIKI_L1_HARD_MAX_BYTES,
+  );
+
+  const primaryRes = loadValidatedWikiIndexLayer({
+    rawRoot: opts.config.root,
+    maxLines,
+    maxBytes,
+    home,
+    extraDenyRoots: opts.extraDenyRoots,
+  });
+  if (!primaryRes.ok) {
+    return { pointer: null, diagnostics: [primaryRes.reason] };
+  }
+
+  const primary = primaryRes.layer;
+  const escapedPrimaryBody = escapePromptBodyTags(primary.finalBody);
+  const openTag =
+    `<botmux_wiki_index root="${escapeXmlAttr(primary.canonicalRoot)}" ` +
+    `index="${escapeXmlAttr(primary.canonicalIndexPath)}" ` +
+    `lines="${primary.lines}" truncated="${primary.truncated ? 'true' : 'false'}">`;
+  const instructionTag = `<instruction>${INSTRUCTION_TEXT}</instruction>`;
+  const primaryBlock =
+    escapedPrimaryBody.length > 0
+      ? `${openTag}\n${instructionTag}\n${escapedPrimaryBody}\n</botmux_wiki_index>`
+      : `${openTag}\n${instructionTag}\n</botmux_wiki_index>`;
+
+  const blocks: string[] = [primaryBlock];
+  const readonlyRoots: string[] = [primary.canonicalRoot];
+  const seenRoots = new Set<string>([
+    process.platform === 'darwin' || process.platform === 'win32'
+      ? primary.canonicalRoot.toLowerCase()
+      : primary.canonicalRoot,
+  ]);
+  const diagnostics: string[] = primary.truncated ? ['wiki_index_truncated'] : [];
+  let totalLines = primary.lines;
+  let totalBytes = primary.bytes;
+  let anyTruncated = primary.truncated;
+
+  if (Array.isArray(opts.config.subscriptions) && opts.config.subscriptions.length > 0) {
+    for (let idx = 0; idx < opts.config.subscriptions.length; idx += 1) {
+      const sub = opts.config.subscriptions[idx]!;
+      const remainingLines = Math.max(0, WIKI_L1_HARD_MAX_LINES - totalLines);
+      const remainingBytes = Math.max(0, WIKI_L1_HARD_MAX_BYTES - totalBytes);
+      if (remainingLines === 0 || remainingBytes === 0) {
+        anyTruncated = true;
+        diagnostics.push('wiki_subscription_budget_exhausted');
+        continue;
+      }
+
+      const subMaxLines = Math.min(
+        remainingLines,
+        resolveBoundedLimit(sub.maxIndexLines, remainingLines, WIKI_L1_HARD_MAX_LINES),
+      );
+      const subMaxBytes = Math.min(
+        remainingBytes,
+        resolveBoundedLimit(sub.maxIndexBytes, remainingBytes, WIKI_L1_HARD_MAX_BYTES),
+      );
+
+      const subRes = loadValidatedWikiIndexLayer({
+        rawRoot: sub.root,
+        maxLines: subMaxLines,
+        maxBytes: subMaxBytes,
+        home,
+        extraDenyRoots: opts.extraDenyRoots,
+      });
+      if (!subRes.ok) {
+        diagnostics.push(`wiki_subscription_${subRes.reason}`);
+        continue;
+      }
+
+      const subKey =
+        process.platform === 'darwin' || process.platform === 'win32'
+          ? subRes.layer.canonicalRoot.toLowerCase()
+          : subRes.layer.canonicalRoot;
+      if (seenRoots.has(subKey)) {
+        diagnostics.push('wiki_subscription_duplicate');
+        continue;
+      }
+      seenRoots.add(subKey);
+      readonlyRoots.push(subRes.layer.canonicalRoot);
+      totalLines += subRes.layer.lines;
+      totalBytes += subRes.layer.bytes;
+      if (subRes.layer.truncated) {
+        anyTruncated = true;
+        diagnostics.push('wiki_subscription_truncated');
+      }
+
+      const label = sub.label?.trim() || `subscription-${idx + 1}`;
+      const escapedSubBody = escapePromptBodyTags(subRes.layer.finalBody);
+      const subOpenTag =
+        `<botmux_wiki_subscription label="${escapeXmlAttr(label)}" ` +
+        `root="${escapeXmlAttr(subRes.layer.canonicalRoot)}" ` +
+        `index="${escapeXmlAttr(subRes.layer.canonicalIndexPath)}" ` +
+        `lines="${subRes.layer.lines}" truncated="${subRes.layer.truncated ? 'true' : 'false'}">`;
+      const subInstructionTag = `<instruction>${SUBSCRIPTION_INSTRUCTION_TEXT}</instruction>`;
+      const subBlock =
+        escapedSubBody.length > 0
+          ? `${subOpenTag}\n${subInstructionTag}\n${escapedSubBody}\n</botmux_wiki_subscription>`
+          : `${subOpenTag}\n${subInstructionTag}\n</botmux_wiki_subscription>`;
+      blocks.push(subBlock);
+    }
+  }
+
+  const promptBlock = blocks.join('\n\n');
+  const fingerprint = createHash('sha256').update(promptBlock, 'utf8').digest('hex');
+
+  return {
+    pointer: {
+      canonicalRoot: primary.canonicalRoot,
+      canonicalIndexPath: primary.canonicalIndexPath,
+      promptBlock,
+      fingerprint,
+      readonlyRoot: primary.canonicalRoot,
+      ...(readonlyRoots.length > 1 ? { readonlyRoots } : {}),
+      lines: totalLines,
+      bytes: totalBytes,
+      truncated: anyTruncated,
       diagnostics: [...diagnostics],
     },
     diagnostics,

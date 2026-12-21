@@ -3501,4 +3501,84 @@ describe('prepareSessionWikiPointer', () => {
       }
     }
   });
+
+  it('mounts layered read-only subscriptions (e.g. Personal + Team Wiki) with deny-root isolation, deduplication, shared budget cap, and combined fingerprinting', () => {
+    const base = createTempDir('botmux-wiki-layered-');
+    const fakeHome = join(base, 'home');
+    const personalRoot = join(base, 'personal-wiki');
+    const teamRoot = join(base, 'team-wiki');
+    const deniedRoot = join(fakeHome, '.ssh');
+    mkdirSync(deniedRoot, { recursive: true });
+    writeFileSync(join(deniedRoot, 'index.md'), '# secret\n', 'utf8');
+
+    initCompiledWiki(personalRoot, { template: 'personal' });
+    initCompiledWiki(teamRoot, { template: 'team' });
+
+    // Config validation: accepts valid subscriptions and rejects malformed/unknown/overflowing ones.
+    expect(
+      normalizeCompiledWikiConfig({
+        root: personalRoot,
+        subscriptions: [{ root: teamRoot, label: 'team-truth', maxIndexLines: 80 }],
+      }),
+    ).toEqual({
+      root: personalRoot,
+      subscriptions: [{ root: teamRoot, label: 'team-truth', maxIndexLines: 80 }],
+    });
+    expect(
+      normalizeCompiledWikiConfig({
+        root: personalRoot,
+        subscriptions: [{ root: teamRoot, badKey: 1 }],
+      }),
+    ).toBeUndefined();
+    expect(
+      normalizeCompiledWikiConfig({
+        root: personalRoot,
+        subscriptions: Array.from({ length: 5 }, (_, i) => ({ root: `/tmp/w-${i}` })),
+      }),
+    ).toBeUndefined();
+
+    const layered = prepareSessionWikiPointer({
+      config: {
+        root: personalRoot,
+        subscriptions: [
+          { root: teamRoot, label: 'team-base' },
+          // Duplicate of primary root -> skipped with diagnostic.
+          { root: personalRoot, label: 'dup-self' },
+          // Denied credential store -> soft-degraded without breaking primary mount or granting readonlyRoot.
+          { root: deniedRoot, label: 'evil-ssh' },
+        ],
+      },
+      homeDir: fakeHome,
+    });
+
+    expect(layered.pointer).not.toBeNull();
+    expect(layered.pointer!.readonlyRoots).toEqual([
+      realpathSync(personalRoot),
+      realpathSync(teamRoot),
+    ]);
+    expect(layered.pointer!.promptBlock).toContain('<botmux_wiki_index ');
+    expect(layered.pointer!.promptBlock).toContain('<botmux_wiki_subscription label="team-base"');
+    expect(layered.pointer!.promptBlock).not.toContain('evil-ssh');
+    expect(layered.diagnostics).toContain('wiki_subscription_duplicate');
+    expect(layered.diagnostics).toContain('wiki_subscription_wiki_root_denied');
+    expect(layered.pointer!.lines).toBeLessThanOrEqual(WIKI_L1_HARD_MAX_LINES);
+    expect(layered.pointer!.bytes).toBeLessThanOrEqual(WIKI_L1_HARD_MAX_BYTES);
+
+    // Updating the subscribed Team Wiki index invalidates the combined SHA-256 fingerprint.
+    const beforeFp = layered.pointer!.fingerprint;
+    writeFileSync(
+      join(teamRoot, 'index.md'),
+      `${readFileSync(join(teamRoot, 'index.md'), 'utf8')}- [New Team Truth](decisions/new.md) — updated\n`,
+      'utf8',
+    );
+    const afterUpdate = prepareSessionWikiPointer({
+      config: {
+        root: personalRoot,
+        subscriptions: [{ root: teamRoot, label: 'team-base' }],
+      },
+      homeDir: fakeHome,
+    });
+    expect(afterUpdate.pointer).not.toBeNull();
+    expect(afterUpdate.pointer!.fingerprint).not.toBe(beforeFp);
+  });
 });

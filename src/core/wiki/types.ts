@@ -55,17 +55,29 @@ export const WIKI_L1_HARD_MAX_LINES = 200;
 export const WIKI_L1_DEFAULT_MAX_BYTES = 16 * 1024;
 export const WIKI_L1_HARD_MAX_BYTES = 16 * 1024;
 export const WIKI_INBOX_MAX_LINES = 50;
+export const WIKI_MAX_SUBSCRIPTIONS = 4;
 
 const WIKI_CONFIG_MIN_LINES = 1;
 const WIKI_CONFIG_MIN_BYTES = 1024;
-const ALLOWED_WIKI_CONFIG_KEYS = new Set(['root', 'maxIndexLines', 'maxIndexBytes']);
+const WIKI_SUBSCRIPTION_MAX_LABEL_CHARS = 64;
+const ALLOWED_WIKI_CONFIG_KEYS = new Set(['root', 'maxIndexLines', 'maxIndexBytes', 'subscriptions']);
+const ALLOWED_WIKI_SUBSCRIPTION_KEYS = new Set(['root', 'label', 'maxIndexLines', 'maxIndexBytes']);
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const WINDOWS_DRIVE_ROOT_RE = /^[A-Za-z]:[\\/]/;
+
+export interface CompiledWikiSubscriptionConfig {
+  root: string;
+  label?: string;
+  maxIndexLines?: number;
+  maxIndexBytes?: number;
+}
 
 export interface CompiledWikiConfig {
   root: string;
   maxIndexLines?: number;
   maxIndexBytes?: number;
+  /** Optional read-only subscribed base wikis (e.g. Personal Wiki subscribing to Team Wiki). */
+  subscriptions?: CompiledWikiSubscriptionConfig[];
 }
 
 export interface WikiFrontmatterV2Fields {
@@ -192,6 +204,8 @@ export interface PreparedWikiPointer {
   promptBlock: string;
   fingerprint: string;
   readonlyRoot: string;
+  /** All mounted canonical read-only roots (primary root first, followed by valid subscribed base wikis). */
+  readonlyRoots?: string[];
   lines: number;
   bytes: number;
   truncated: boolean;
@@ -269,6 +283,103 @@ export function truncateUtf8Bytes(text: string, maxBytes: number): { text: strin
  * `..` traversal, control chars, or non-integer/negative/non-finite numeric limits.
  * Clamps valid non-negative integer `maxIndexLines` (`1..200`) and `maxIndexBytes` (`1024..16384`).
  */
+function normalizeWikiLimitBounds(
+  record: Record<string, unknown>,
+  strictBounds: boolean,
+): { ok: true; maxIndexLines?: number; maxIndexBytes?: number } | { ok: false } {
+  let maxIndexLines: number | undefined;
+  let maxIndexBytes: number | undefined;
+
+  if (record.maxIndexLines !== undefined) {
+    if (
+      typeof record.maxIndexLines !== 'number' ||
+      !Number.isFinite(record.maxIndexLines) ||
+      !Number.isInteger(record.maxIndexLines) ||
+      record.maxIndexLines < 0
+    ) {
+      return { ok: false };
+    }
+    if (
+      strictBounds &&
+      (record.maxIndexLines < WIKI_CONFIG_MIN_LINES ||
+        record.maxIndexLines > WIKI_L1_HARD_MAX_LINES)
+    ) {
+      return { ok: false };
+    }
+    maxIndexLines = Math.min(
+      WIKI_L1_HARD_MAX_LINES,
+      Math.max(WIKI_CONFIG_MIN_LINES, record.maxIndexLines),
+    );
+  }
+
+  if (record.maxIndexBytes !== undefined) {
+    if (
+      typeof record.maxIndexBytes !== 'number' ||
+      !Number.isFinite(record.maxIndexBytes) ||
+      !Number.isInteger(record.maxIndexBytes) ||
+      record.maxIndexBytes < 0
+    ) {
+      return { ok: false };
+    }
+    if (
+      strictBounds &&
+      (record.maxIndexBytes < WIKI_CONFIG_MIN_BYTES ||
+        record.maxIndexBytes > WIKI_L1_HARD_MAX_BYTES)
+    ) {
+      return { ok: false };
+    }
+    maxIndexBytes = Math.min(
+      WIKI_L1_HARD_MAX_BYTES,
+      Math.max(WIKI_CONFIG_MIN_BYTES, record.maxIndexBytes),
+    );
+  }
+
+  return {
+    ok: true,
+    ...(maxIndexLines !== undefined ? { maxIndexLines } : {}),
+    ...(maxIndexBytes !== undefined ? { maxIndexBytes } : {}),
+  };
+}
+
+function normalizeWikiSubscriptionConfig(
+  raw: unknown,
+  strictBounds: boolean,
+): CompiledWikiSubscriptionConfig | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return undefined;
+  }
+  const record = raw as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!ALLOWED_WIKI_SUBSCRIPTION_KEYS.has(key)) {
+      return undefined;
+    }
+  }
+  const root = validateWikiRootSyntax(record.root);
+  if (!root) return undefined;
+
+  let label: string | undefined;
+  if (record.label !== undefined) {
+    if (typeof record.label !== 'string' || CONTROL_CHAR_RE.test(record.label)) {
+      return undefined;
+    }
+    const trimmedLabel = record.label.trim();
+    if (trimmedLabel.length === 0 || trimmedLabel.length > WIKI_SUBSCRIPTION_MAX_LABEL_CHARS) {
+      return undefined;
+    }
+    label = trimmedLabel;
+  }
+
+  const bounds = normalizeWikiLimitBounds(record, strictBounds);
+  if (!bounds.ok) return undefined;
+
+  return {
+    root,
+    ...(label !== undefined ? { label } : {}),
+    ...(bounds.maxIndexLines !== undefined ? { maxIndexLines: bounds.maxIndexLines } : {}),
+    ...(bounds.maxIndexBytes !== undefined ? { maxIndexBytes: bounds.maxIndexBytes } : {}),
+  };
+}
+
 export function normalizeCompiledWikiConfig(
   raw: unknown,
   opts?: { strictBounds?: boolean },
@@ -289,50 +400,30 @@ export function normalizeCompiledWikiConfig(
   }
 
   const strictBounds = opts?.strictBounds === true;
-  const normalized: CompiledWikiConfig = { root };
-
-  if (record.maxIndexLines !== undefined) {
-    if (
-      typeof record.maxIndexLines !== 'number' ||
-      !Number.isFinite(record.maxIndexLines) ||
-      !Number.isInteger(record.maxIndexLines) ||
-      record.maxIndexLines < 0
-    ) {
-      return undefined;
-    }
-    if (
-      strictBounds &&
-      (record.maxIndexLines < WIKI_CONFIG_MIN_LINES ||
-        record.maxIndexLines > WIKI_L1_HARD_MAX_LINES)
-    ) {
-      return undefined;
-    }
-    normalized.maxIndexLines = Math.min(
-      WIKI_L1_HARD_MAX_LINES,
-      Math.max(WIKI_CONFIG_MIN_LINES, record.maxIndexLines),
-    );
+  const bounds = normalizeWikiLimitBounds(record, strictBounds);
+  if (!bounds.ok) {
+    return undefined;
   }
 
-  if (record.maxIndexBytes !== undefined) {
-    if (
-      typeof record.maxIndexBytes !== 'number' ||
-      !Number.isFinite(record.maxIndexBytes) ||
-      !Number.isInteger(record.maxIndexBytes) ||
-      record.maxIndexBytes < 0
-    ) {
+  const normalized: CompiledWikiConfig = {
+    root,
+    ...(bounds.maxIndexLines !== undefined ? { maxIndexLines: bounds.maxIndexLines } : {}),
+    ...(bounds.maxIndexBytes !== undefined ? { maxIndexBytes: bounds.maxIndexBytes } : {}),
+  };
+
+  if (record.subscriptions !== undefined) {
+    if (!Array.isArray(record.subscriptions) || record.subscriptions.length > WIKI_MAX_SUBSCRIPTIONS) {
       return undefined;
     }
-    if (
-      strictBounds &&
-      (record.maxIndexBytes < WIKI_CONFIG_MIN_BYTES ||
-        record.maxIndexBytes > WIKI_L1_HARD_MAX_BYTES)
-    ) {
-      return undefined;
+    const subs: CompiledWikiSubscriptionConfig[] = [];
+    for (const entry of record.subscriptions) {
+      const sub = normalizeWikiSubscriptionConfig(entry, strictBounds);
+      if (!sub) return undefined;
+      subs.push(sub);
     }
-    normalized.maxIndexBytes = Math.min(
-      WIKI_L1_HARD_MAX_BYTES,
-      Math.max(WIKI_CONFIG_MIN_BYTES, record.maxIndexBytes),
-    );
+    if (subs.length > 0) {
+      normalized.subscriptions = subs;
+    }
   }
 
   return normalized;
