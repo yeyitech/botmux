@@ -20,6 +20,7 @@ import { dirname, join } from 'node:path';
 import MarkdownIt from 'markdown-it';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  compileWikiIndexMarkdown,
   initCompiledWiki,
   lintCompiledWiki,
   normalizeCompiledWikiConfig,
@@ -3033,6 +3034,129 @@ describe('lintCompiledWiki frontmatter v2 contract', () => {
     expect(reportOnDueDay.warnings).toHaveLength(1);
     expect(reportOnDueDay.warnings[0]).toContain('decisions/fence-new.md');
     expect(reportOnDueDay.warnings[0]).toContain('2026-12-15 < 2026-12-21');
+  });
+});
+
+describe('compileWikiIndexMarkdown', () => {
+  it('compiles a 3-section L1 index with private lexicon, active commitments, domain pointers, and retired pages passing all 5 lint gates', () => {
+    const root = join(createTempDir(), 'wiki-build-index');
+    initCompiledWiki(root, { template: 'team' });
+
+    writeFileSync(
+      join(root, 'decisions', 'fence-v2.md'),
+      [
+        '---',
+        'title: "[Prod] Durable Fence"',
+        'type: decision',
+        'updated: 2026-12-21',
+        'summary: "持久化协调围栏，禁止模糊态重放"',
+        'aliases:',
+        '  - "coord-fence"',
+        '  - "Alpha-Fence"',
+        'status: active',
+        '---',
+        '',
+        '# Durable Fence',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    writeFileSync(
+      join(root, 'decisions', 'fence-v1.md'),
+      [
+        '---',
+        'title: "Legacy Fence"',
+        'type: decision',
+        'updated: 2026-12-10',
+        'summary: "旧版内存围栏"',
+        'status: superseded',
+        'superseded_by: "decisions/fence-v2.md"',
+        '---',
+        '',
+        '# Legacy Fence',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    writeFileSync(
+      join(root, 'entities', 'gateway.md'),
+      [
+        '---',
+        'title: "Internal API Gateway"',
+        'type: entity',
+        'updated: 2026-12-21',
+        'summary: "核心接入层网关与灰度路由入口"',
+        'aliases:',
+        '  - "gw-core"',
+        'status: active',
+        '---',
+        '',
+        '# Internal API Gateway',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const preview = compileWikiIndexMarkdown(root);
+    expect(preview.written).toBe(false);
+    expect(preview.lexiconOmitted).toBe(false);
+    expect(preview.aliasEntries).toBe(2);
+    expect(preview.commitmentsCount).toBeGreaterThanOrEqual(1);
+    expect(preview.retiredCount).toBe(1);
+    expect(preview.content).toContain('## Private Lexicon & Aliases');
+    expect(preview.content).toContain('`coord-fence`, `Alpha-Fence` → `decisions/fence-v2.md`');
+    expect(preview.content).toContain('## Active Commitments & Constraints');
+    expect(preview.content).toContain('[\\[Prod\\] Durable Fence](decisions/fence-v2.md)');
+    expect(preview.content).toContain('## Domain Knowledge Pointers');
+    expect(preview.content).toContain('## Retired & Superseded');
+    expect(preview.content).toContain('[superseded -> decisions/fence-v2.md]');
+
+    const written = compileWikiIndexMarkdown(root, { write: true });
+    expect(written.written).toBe(true);
+    expect(written.lint?.ok).toBe(true);
+    expect(written.lint?.errors).toEqual([]);
+    expect(lintCompiledWiki(root).ok).toBe(true);
+  });
+
+  it('gracefully sheds optional lexicon under tight maxLines while preserving Gate 2 bijection, and fails closed on capacity overflow', () => {
+    const root = join(createTempDir(), 'wiki-build-budget');
+    initCompiledWiki(root, { template: 'team' });
+
+    writeFileSync(
+      join(root, 'entities', 'svc-a.md'),
+      [
+        '---',
+        'title: "Service A"',
+        'type: entity',
+        'updated: 2026-12-21',
+        'summary: "Service A summary"',
+        'aliases:',
+        '  - "svc-a"',
+        '---',
+        '',
+        '# Service A',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    // Compact budget fits heading + all formal page links, so lexicon must be shed while keeping Gate 2 valid.
+    const full = compileWikiIndexMarkdown(root);
+    const tightMaxLines = full.formalPages + 1;
+    const tight = compileWikiIndexMarkdown(root, { write: true, maxLines: tightMaxLines });
+    expect(tight.lexiconOmitted).toBe(true);
+    expect(tight.aliasEntries).toBe(0);
+    expect(tight.lineCount).toBeLessThanOrEqual(tightMaxLines);
+    expect(tight.lint?.ok).toBe(true);
+
+    // Too few lines even for heading + bare formal links -> fails closed without mutating disk.
+    const before = readFileSync(join(root, 'index.md'), 'utf8');
+    expect(() =>
+      compileWikiIndexMarkdown(root, { write: true, maxLines: full.formalPages }),
+    ).toThrow(/Compiled index exceeds budget/);
+    expect(readFileSync(join(root, 'index.md'), 'utf8')).toBe(before);
   });
 });
 

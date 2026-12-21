@@ -24,6 +24,7 @@ import { formatWikiInboxMarkdown, sanitizeWikiSingleLine } from './inbox-format.
 import { lintCompiledWiki, parseWikiFrontmatter } from './linter.js';
 import { buildWikiTemplateBundle } from './templates.js';
 import {
+  countWikiLines,
   formatWikiStatusPrefix,
   truncateUtf8Bytes,
   WIKI_DIR_TO_PAGE_TYPE,
@@ -35,9 +36,11 @@ import {
   WIKI_PAGE_TYPES,
   WIKI_TEMPLATES,
   type RenderedWikiInboxNote,
+  type WikiBuildIndexResult,
   type WikiInboxNoteInput,
   type WikiInboxNoteResult,
   type WikiInitResult,
+  type WikiLintReport,
   type WikiPageStatus,
   type WikiPageType,
   type WikiTemplateId,
@@ -1027,4 +1030,294 @@ export function renderWikiL1Index(
   }
 
   return lines;
+}
+
+interface CompiledIndexPage {
+  readonly relPath: string;
+  readonly type: WikiPageType;
+  readonly title: string;
+  readonly summary: string;
+  readonly status: WikiPageStatus;
+  readonly supersededBy: string;
+  readonly aliases: readonly string[];
+}
+
+function escapeMarkdownLinkText(text: string): string {
+  return text.replace(/([\\[\]])/g, '\\$1');
+}
+
+function escapeInlineCodeToken(text: string): string {
+  return text.replace(/`/g, "'");
+}
+
+function parseOptionalAliasesDisplay(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const aliases: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const cleaned = sanitizeSingleLine(entry);
+    if (cleaned.length === 0) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    aliases.push(cleaned);
+  }
+  return aliases;
+}
+
+function formatFormalIndexLine(page: CompiledIndexPage, summaryOverride?: string): string {
+  const escapedTitle = escapeMarkdownLinkText(page.title);
+  const statusTag =
+    page.status === 'superseded'
+      ? page.supersededBy
+        ? `[superseded -> ${page.supersededBy}] `
+        : '[superseded] '
+      : page.status === 'deprecated'
+        ? '[deprecated] '
+        : '';
+  const summaryText = summaryOverride !== undefined ? summaryOverride : `${statusTag}${page.summary}`;
+  if (summaryText.length === 0) {
+    return `- [${escapedTitle}](${page.relPath})`;
+  }
+  return `- [${escapedTitle}](${page.relPath}) — ${summaryText}`;
+}
+
+function renderStructuredIndexDoc(opts: {
+  heading: string;
+  lexiconLines: readonly string[];
+  commitmentLines: readonly string[];
+  domainLines: readonly string[];
+  retiredLines: readonly string[];
+  includeLexicon: boolean;
+  compact: boolean;
+}): string {
+  const out: string[] = [opts.heading];
+  if (opts.compact) {
+    out.push(...opts.commitmentLines, ...opts.domainLines, ...opts.retiredLines);
+    return `${out.join('\n')}\n`;
+  }
+
+  if (opts.includeLexicon && opts.lexiconLines.length > 0) {
+    out.push('', '## Private Lexicon & Aliases', '', ...opts.lexiconLines);
+  }
+  if (opts.commitmentLines.length > 0) {
+    out.push('', '## Active Commitments & Constraints', '', ...opts.commitmentLines);
+  }
+  if (opts.domainLines.length > 0) {
+    out.push('', '## Domain Knowledge Pointers', '', ...opts.domainLines);
+  }
+  if (opts.retiredLines.length > 0) {
+    out.push('', '## Retired & Superseded', '', ...opts.retiredLines);
+  }
+  return `${out.join('\n')}\n`;
+}
+
+/**
+ * Compiles a deterministic, Gate-2-bijection-compliant three-section L1 `index.md`
+ * from formal pages' frontmatter:
+ * 1. Private Lexicon & Aliases (plain-text backtick routing table; zero duplicate Markdown links)
+ * 2. Active Commitments & Constraints (`decision` / `preference` active pages)
+ * 3. Domain Knowledge Pointers (`entity` / `topic` / `pattern` active pages + retired subsection)
+ *
+ * Strictly enforces `maxLines` (<= 200) and UTF-8 `maxBytes` (<= 16 KiB). Gracefully
+ * sheds the optional lexicon and section spacing before clipping summaries; fails closed
+ * with `index_capacity_exceeded` if bare formal links cannot fit within the hard budget.
+ */
+export function compileWikiIndexMarkdown(
+  wikiDir: string,
+  opts?: {
+    write?: boolean;
+    maxLines?: number;
+    maxBytes?: number;
+    heading?: string;
+    maxFileBytes?: number;
+  },
+): WikiBuildIndexResult {
+  const maxLines = resolveFiniteLimit(
+    opts?.maxLines,
+    WIKI_L1_DEFAULT_MAX_LINES,
+    WIKI_L1_HARD_MAX_LINES,
+  );
+  const maxBytes = resolveFiniteLimit(
+    opts?.maxBytes,
+    WIKI_L1_HARD_MAX_BYTES,
+    WIKI_L1_HARD_MAX_BYTES,
+  );
+  const maxFileBytes =
+    typeof opts?.maxFileBytes === 'number' && Number.isFinite(opts.maxFileBytes) && opts.maxFileBytes > 0
+      ? Math.floor(opts.maxFileBytes)
+      : undefined;
+
+  const canonicalRoot = ensureSafeWikiRootDir(wikiDir, false);
+  if (!canonicalRoot) {
+    throw new Error(`Wiki directory does not exist: ${resolve(wikiDir)}`);
+  }
+
+  const rawHeading = sanitizeSingleLine(opts?.heading);
+  const heading = rawHeading.length > 0
+    ? (rawHeading.startsWith('#') ? rawHeading : `# ${rawHeading}`)
+    : '# Compiled Wiki Index';
+
+  const pages: CompiledIndexPage[] = [];
+  for (const dirName of Object.values(WIKI_PAGE_DIRS)) {
+    const expectedType = WIKI_DIR_TO_PAGE_TYPE[dirName]!;
+    const dirAbs = join(canonicalRoot, dirName);
+    for (const file of collectSafeMarkdownUnder(dirAbs, canonicalRoot)) {
+      const content = readStoreFileWithOptionalLimit(file.absPath, maxFileBytes);
+      if (content === undefined) continue;
+      const parsed = parseWikiFrontmatter(content);
+      const fm = parsed.ok ? parsed.data : undefined;
+      const stem = basename(file.relPath, '.md');
+      const rawType = fm?.type;
+      const pageType: WikiPageType =
+        typeof rawType === 'string' && (WIKI_PAGE_TYPES as readonly string[]).includes(rawType)
+          ? (rawType as WikiPageType)
+          : expectedType;
+      const title =
+        sanitizeSingleLine(fm?.title) || extractFirstHeading(parsed.body) || stem;
+      const summary = sanitizeSingleLine(fm?.summary) || title;
+      const status = parseOptionalStatus(fm?.status);
+      const supersededBy =
+        status === 'superseded' ? sanitizeSingleLine(fm?.superseded_by) : '';
+      const aliases = parseOptionalAliasesDisplay(fm?.aliases);
+      pages.push({
+        relPath: file.relPath,
+        type: pageType,
+        title,
+        summary,
+        status,
+        supersededBy,
+        aliases,
+      });
+    }
+  }
+
+  pages.sort((a, b) => compareAscii(a.relPath, b.relPath));
+
+  const activeCommitments = pages.filter(
+    (p) => p.status === 'active' && (p.type === 'decision' || p.type === 'preference'),
+  );
+  const activeDomain = pages.filter(
+    (p) => p.status === 'active' && p.type !== 'decision' && p.type !== 'preference',
+  );
+  const retired = pages
+    .filter((p) => p.status !== 'active')
+    .sort((a, b) => {
+      const rankDiff = STATUS_RANK[a.status] - STATUS_RANK[b.status];
+      return rankDiff !== 0 ? rankDiff : compareAscii(a.relPath, b.relPath);
+    });
+
+  const lexiconLines: string[] = [];
+  for (const page of pages) {
+    if (page.status !== 'active' || page.aliases.length === 0) continue;
+    const aliasTokens = page.aliases.map((a) => `\`${escapeInlineCodeToken(a)}\``).join(', ');
+    lexiconLines.push(`- ${aliasTokens} → \`${escapeInlineCodeToken(page.relPath)}\``);
+  }
+
+  const commitmentLines = activeCommitments.map((p) => formatFormalIndexLine(p));
+  const domainLines = activeDomain.map((p) => formatFormalIndexLine(p));
+  const retiredLines = retired.map((p) => formatFormalIndexLine(p));
+
+  const fitsBudget = (doc: string): boolean =>
+    countWikiLines(doc) <= maxLines && Buffer.byteLength(doc, 'utf8') <= maxBytes;
+
+  let lexiconOmitted = false;
+  let content = renderStructuredIndexDoc({
+    heading,
+    lexiconLines,
+    commitmentLines,
+    domainLines,
+    retiredLines,
+    includeLexicon: true,
+    compact: false,
+  });
+
+  if (!fitsBudget(content) && lexiconLines.length > 0) {
+    lexiconOmitted = true;
+    content = renderStructuredIndexDoc({
+      heading,
+      lexiconLines,
+      commitmentLines,
+      domainLines,
+      retiredLines,
+      includeLexicon: false,
+      compact: false,
+    });
+  }
+
+  if (!fitsBudget(content)) {
+    lexiconOmitted = lexiconLines.length > 0;
+    content = renderStructuredIndexDoc({
+      heading,
+      lexiconLines,
+      commitmentLines,
+      domainLines,
+      retiredLines,
+      includeLexicon: false,
+      compact: true,
+    });
+  }
+
+  // If compact mode still exceeds byte budget (but fits line budget), deterministically
+  // clip summaries while keeping every formal page Markdown link intact for Gate 2 bijection.
+  if (countWikiLines(content) <= maxLines && Buffer.byteLength(content, 'utf8') > maxBytes) {
+    const orderedPages = [...activeCommitments, ...activeDomain, ...retired];
+    const bareLines = orderedPages.map((p) => formatFormalIndexLine(p, ''));
+    const bareDoc = `${[heading, ...bareLines].join('\n')}\n`;
+    const bareBytes = Buffer.byteLength(bareDoc, 'utf8');
+    if (bareBytes <= maxBytes && orderedPages.length > 0) {
+      const sepBytes = Buffer.byteLength(' — …', 'utf8');
+      const perPageExtra = Math.floor((maxBytes - bareBytes) / orderedPages.length);
+      const clippedLines = orderedPages.map((p) => {
+        if (perPageExtra <= sepBytes) return formatFormalIndexLine(p, '');
+        const fullLine = formatFormalIndexLine(p);
+        const bareLine = formatFormalIndexLine(p, '');
+        if (Buffer.byteLength(fullLine, 'utf8') - Buffer.byteLength(bareLine, 'utf8') <= perPageExtra) {
+          return fullLine;
+        }
+        const statusTag =
+          p.status === 'superseded'
+            ? p.supersededBy
+              ? `[superseded -> ${p.supersededBy}] `
+              : '[superseded] '
+            : p.status === 'deprecated'
+              ? '[deprecated] '
+              : '';
+        const { text: clipped } = truncateUtf8Bytes(`${statusTag}${p.summary}`, perPageExtra - sepBytes);
+        return clipped.length > 0 ? formatFormalIndexLine(p, `${clipped}…`) : bareLine;
+      });
+      content = `${[heading, ...clippedLines].join('\n')}\n`;
+    }
+  }
+
+  const lineCount = countWikiLines(content);
+  const byteCount = Buffer.byteLength(content, 'utf8');
+  if (lineCount > maxLines || byteCount > maxBytes) {
+    throw taggedWikiError(
+      'index_capacity_exceeded',
+      `Compiled index exceeds budget (${lineCount}/${maxLines} lines, ${byteCount}/${maxBytes} bytes for ${pages.length} formal pages)`,
+    );
+  }
+
+  let lint: WikiLintReport | undefined;
+  const written = opts?.write === true;
+  if (written) {
+    writeFileAtomicallyNoFollow(canonicalRoot, 'index.md', content, true);
+    lint = lintCompiledWiki(canonicalRoot);
+  }
+
+  return {
+    root: canonicalRoot,
+    content,
+    written,
+    lineCount,
+    byteCount,
+    formalPages: pages.length,
+    aliasEntries: lexiconOmitted ? 0 : lexiconLines.length,
+    commitmentsCount: activeCommitments.length,
+    retiredCount: retired.length,
+    lexiconOmitted,
+    ...(lint ? { lint } : {}),
+  };
 }

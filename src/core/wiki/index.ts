@@ -19,6 +19,7 @@ export {
   type RenderedWikiInboxNote,
   type WriteWikiInboxNoteOptions,
   type WikiInitResult,
+  type WikiBuildIndexResult,
   type WikiLintStats,
   type WikiLintReport,
   type PreparedWikiPointer,
@@ -30,6 +31,7 @@ export {
   renderWikiInboxNote,
   writeWikiInboxNote,
   renderWikiL1Index,
+  compileWikiIndexMarkdown,
 } from './store.js';
 
 export {

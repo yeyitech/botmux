@@ -5,10 +5,12 @@ import {
   WIKI_L1_HARD_MAX_BYTES,
   WIKI_L1_HARD_MAX_LINES,
   WIKI_TEMPLATES,
+  compileWikiIndexMarkdown,
   initCompiledWiki,
   lintCompiledWiki,
   renderWikiL1Index,
   writeWikiInboxNote,
+  type WikiBuildIndexResult,
   type WikiInboxKind,
   type WikiInboxNoteInput,
   type WikiInboxNoteResult,
@@ -37,6 +39,7 @@ const WIKI_USAGE = [
   '         [--ref <ref>] [--confidence low|medium|high] [--json]',
   '       botmux wiki lint <dir> [--no-strict-privacy] [--json]',
   '       botmux wiki index <dir> [--entity <e>] [--max-lines <n>] [--max-bytes <n>] [--json]',
+  '       botmux wiki build-index <dir> [--write] [--max-lines <n>] [--max-bytes <n>] [--json]',
   '       botmux wiki --help',
 ].join('\n');
 
@@ -71,6 +74,14 @@ export type WikiCommand =
       action: 'index';
       wikiDir: string;
       relevantEntities: string[];
+      maxLines?: number;
+      maxBytes?: number;
+      json: boolean;
+    }
+  | {
+      action: 'build-index';
+      wikiDir: string;
+      write: boolean;
       maxLines?: number;
       maxBytes?: number;
       json: boolean;
@@ -185,8 +196,23 @@ function isWikiConfidence(value: string): value is WikiConfidenceLevel {
   return (WIKI_CONFIDENCE_LEVELS as readonly string[]).includes(value);
 }
 
-function isMutatingWikiAction(action: string | undefined): boolean {
-  return action === 'init' || action === 'inbox';
+function isMutatingWikiCommand(command: WikiCommand): boolean {
+  return (
+    command.action === 'init' ||
+    command.action === 'inbox' ||
+    (command.action === 'build-index' && command.write)
+  );
+}
+
+function isMutatingWikiArgs(args: readonly string[]): boolean {
+  const action = args[0];
+  if (action === 'init' || action === 'inbox') return true;
+  if (action === 'build-index') {
+    const endIdx = args.indexOf('--');
+    const optionSlice = endIdx === -1 ? args.slice(1) : args.slice(1, endIdx);
+    return optionSlice.includes('--write');
+  }
+  return false;
 }
 
 export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
@@ -197,13 +223,20 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
   if (action === '--help' || action === '-h' || action === 'help') {
     return { action: 'help' };
   }
-  if (action !== 'init' && action !== 'inbox' && action !== 'lint' && action !== 'index') {
+  if (
+    action !== 'init' &&
+    action !== 'inbox' &&
+    action !== 'lint' &&
+    action !== 'index' &&
+    action !== 'build-index'
+  ) {
     throw new Error(`unknown wiki subcommand: ${action}\n${WIKI_USAGE}`);
   }
 
   let json = false;
   let template: WikiTemplateId | undefined;
   let overwrite = false;
+  let write = false;
   let source: string | undefined;
   let inboxEntity: string | undefined;
   let title: string | undefined;
@@ -238,6 +271,11 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
     if (raw === '--overwrite') {
       if (action !== 'init') throw new Error('--overwrite is only valid for init');
       overwrite = true;
+      continue;
+    }
+    if (raw === '--write') {
+      if (action !== 'build-index') throw new Error('--write is only valid for build-index');
+      write = true;
       continue;
     }
     if (raw === '--no-strict-privacy') {
@@ -316,12 +354,16 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
           break;
         }
         case '--max-lines': {
-          if (action !== 'index') throw new Error('--max-lines is only valid for index');
+          if (action !== 'index' && action !== 'build-index') {
+            throw new Error('--max-lines is only valid for index or build-index');
+          }
           maxLines = parsePositiveInt(value, '--max-lines', 1, WIKI_L1_HARD_MAX_LINES);
           break;
         }
         case '--max-bytes': {
-          if (action !== 'index') throw new Error('--max-bytes is only valid for index');
+          if (action !== 'index' && action !== 'build-index') {
+            throw new Error('--max-bytes is only valid for index or build-index');
+          }
           maxBytes = parsePositiveInt(value, '--max-bytes', 32, WIKI_L1_HARD_MAX_BYTES);
           break;
         }
@@ -378,6 +420,17 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
     };
   }
 
+  if (action === 'build-index') {
+    return {
+      action: 'build-index',
+      wikiDir,
+      write,
+      ...(maxLines !== undefined ? { maxLines } : {}),
+      ...(maxBytes !== undefined ? { maxBytes } : {}),
+      json,
+    };
+  }
+
   return {
     action: 'index',
     wikiDir,
@@ -427,6 +480,19 @@ function formatLintOutput(report: WikiLintReport): string {
   return lines.join('\n');
 }
 
+function formatBuildIndexOutput(result: WikiBuildIndexResult): string {
+  if (!result.written) {
+    return result.content.trimEnd();
+  }
+  const lintSummary = result.lint
+    ? `Lint: ${result.lint.ok ? 'PASS' : 'FAIL'} (${result.lint.errors.length} errors, ${result.lint.warnings.length} warnings)`
+    : '';
+  return [
+    `Compiled index.md at ${result.root} (${result.lineCount} lines, ${result.byteCount} bytes; pages=${result.formalPages}, lexicon=${result.aliasEntries}, commitments=${result.commitmentsCount}, retired=${result.retiredCount})`,
+    ...(lintSummary ? [lintSummary] : []),
+  ].join('\n');
+}
+
 export function executeWikiCommand(
   command: WikiCommand,
   opts?: Pick<WikiCommandRunOptions, 'isBlockedInSession' | 'now'>,
@@ -440,7 +506,7 @@ export function executeWikiCommand(
     };
   }
 
-  if (opts?.isBlockedInSession && isMutatingWikiAction(command.action)) {
+  if (opts?.isBlockedInSession && isMutatingWikiCommand(command)) {
     const data = { ok: false, error: WIKI_SESSION_BLOCKED_ERROR };
     return {
       exitCode: 2,
@@ -501,6 +567,22 @@ export function executeWikiCommand(
     };
   }
 
+  if (command.action === 'build-index') {
+    const result = compileWikiIndexMarkdown(wikiDir, {
+      write: command.write,
+      ...(command.maxLines !== undefined ? { maxLines: command.maxLines } : {}),
+      ...(command.maxBytes !== undefined ? { maxBytes: command.maxBytes } : {}),
+    });
+    const lintOk = result.lint ? result.lint.ok : true;
+    const data = { ok: lintOk, ...result };
+    return {
+      exitCode: lintOk ? 0 : 1,
+      data,
+      output: command.json ? JSON.stringify(data) : formatBuildIndexOutput(result),
+      stream: 'stdout',
+    };
+  }
+
   const lines = renderWikiL1Index(wikiDir, {
     ...(command.maxLines !== undefined ? { maxLines: command.maxLines } : {}),
     ...(command.maxBytes !== undefined ? { maxBytes: command.maxBytes } : {}),
@@ -525,7 +607,7 @@ export async function runWikiCommand(
 
   if (
     opts?.isBlockedInSession
-    && isMutatingWikiAction(args[0])
+    && isMutatingWikiArgs(args)
     && !args.includes('--help')
     && !args.includes('-h')
   ) {

@@ -566,4 +566,77 @@ describe('runWikiCommand end-to-end', () => {
     expect(parsed.ok).toBe(false);
     expect(parsed.error).toContain('requires <dir>');
   });
+
+  it('supports build-index dry-run, --write, --json, and blocks --write inside a session while allowing read-only preview', async () => {
+    const base = makeTempDir();
+    const wikiDir = join(base, 'build-idx-wiki');
+    expect((await captureRun(['init', wikiDir, '--template', 'team'])).code).toBe(0);
+
+    writeFileSync(
+      join(wikiDir, 'decisions', 'rule-1.md'),
+      [
+        '---',
+        'title: "Primary Lease Rule"',
+        'type: decision',
+        'updated: 2026-12-21',
+        'summary: "定时任务跨副本租约防重"',
+        'aliases:',
+        '  - "lease-rule"',
+        'status: active',
+        '---',
+        '',
+        '# Primary Lease Rule',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    expect(parseWikiCommandArgs(['build-index', wikiDir, '--write', '--max-lines', '150', '--json'])).toEqual({
+      action: 'build-index',
+      wikiDir,
+      write: true,
+      maxLines: 150,
+      json: true,
+    });
+    expect(() => parseWikiCommandArgs(['lint', wikiDir, '--write'])).toThrow(/only valid for build-index/);
+
+    // Read-only preview is allowed even inside a blocked session and does not mutate index.md.
+    const indexBefore = readFileSync(join(wikiDir, 'index.md'), 'utf8');
+    const previewRes = await captureRun(['build-index', wikiDir, '--json'], { isBlockedInSession: true });
+    expect(previewRes.code).toBe(0);
+    const previewJson = JSON.parse(previewRes.stdout.join('\n')) as {
+      ok: boolean;
+      written: boolean;
+      aliasEntries: number;
+      content: string;
+    };
+    expect(previewJson.ok).toBe(true);
+    expect(previewJson.written).toBe(false);
+    expect(previewJson.aliasEntries).toBe(1);
+    expect(previewJson.content).toContain('`lease-rule` → `decisions/rule-1.md`');
+    expect(readFileSync(join(wikiDir, 'index.md'), 'utf8')).toBe(indexBefore);
+
+    // Mutating --write is strictly blocked inside a session.
+    const blockedWrite = await captureRun(['build-index', wikiDir, '--write', '--json'], {
+      isBlockedInSession: true,
+    });
+    expect(blockedWrite.code).toBe(2);
+    expect(JSON.parse(blockedWrite.stdout.join('\n'))).toEqual({
+      ok: false,
+      error: WIKI_SESSION_BLOCKED_ERROR,
+    });
+
+    // Host-side --write compiles index.md atomically and passes lint.
+    const writeRes = await captureRun(['build-index', wikiDir, '--write', '--json']);
+    expect(writeRes.code).toBe(0);
+    const writeJson = JSON.parse(writeRes.stdout.join('\n')) as {
+      ok: boolean;
+      written: boolean;
+      lint: { ok: boolean };
+    };
+    expect(writeJson.ok).toBe(true);
+    expect(writeJson.written).toBe(true);
+    expect(writeJson.lint.ok).toBe(true);
+    expect(readFileSync(join(wikiDir, 'index.md'), 'utf8')).toContain('## Private Lexicon & Aliases');
+  });
 });

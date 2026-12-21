@@ -158,6 +158,20 @@ export interface WikiInitResult {
   lint: WikiLintReport;
 }
 
+export interface WikiBuildIndexResult {
+  root: string;
+  content: string;
+  written: boolean;
+  lineCount: number;
+  byteCount: number;
+  formalPages: number;
+  aliasEntries: number;
+  commitmentsCount: number;
+  retiredCount: number;
+  lexiconOmitted: boolean;
+  lint?: WikiLintReport;
+}
+
 export interface WikiLintStats {
   formalPages: number;
   indexedLinks: number;
